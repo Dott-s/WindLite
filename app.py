@@ -110,6 +110,8 @@ async def tab_info(request):
 
 async def tab_close(request):
     request.app["tabs"].close(int(request.match_info["tid"]))
+    if not request.app["tabs"].tabs:
+        trim_memory()
     return web.json_response({"ok": True})
 
 
@@ -807,6 +809,23 @@ def _clear_state():
         pass
 
 
+def trim_memory():
+    """Release memory pages back to the OS (visible in Task Manager)."""
+    try:
+        import gc
+        gc.collect()
+        if os.name == "nt":
+            import ctypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            ps = ctypes.WinDLL("psapi", use_last_error=True)
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            ps.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+            ps.EmptyWorkingSet.restype = ctypes.c_int
+            ps.EmptyWorkingSet(k.GetCurrentProcess())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def shutdown():
     """Unified exit: clear state file + tray icon, then die."""
     _clear_state()
@@ -824,6 +843,8 @@ async def watchdog(app):
         if attached:
             idle_since = None
             continue
+        # idle: trim working set so the tray app stays light in Task Manager
+        trim_memory()
         if idle_since is None:
             idle_since = time.time()
         elif time.time() - idle_since > 15 and time.time() - start > 30:
@@ -870,6 +891,12 @@ def open_window(url, prefer_app=False):
 async def on_startup(app):
     app["tabs"].loop = asyncio.get_running_loop()
     asyncio.get_running_loop().create_task(watchdog(app))
+
+    async def _trim_later():
+        await asyncio.sleep(12)   # after browser page load settles
+        trim_memory()
+
+    asyncio.get_running_loop().create_task(_trim_later())
 
 
 def make_app(port):

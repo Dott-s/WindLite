@@ -4,8 +4,8 @@ import asyncio
 import threading
 import time
 
-import paramiko
-import serial
+# paramiko / pyserial are imported lazily inside the tab classes:
+# saves ~12 MB of memory until an SSH / serial session is actually opened.
 
 
 class BaseTab:
@@ -89,6 +89,7 @@ class SshTab(BaseTab):
         key_path = self.params.get("key_path") or None
         passphrase = self.params.get("passphrase") or None
 
+        import paramiko  # lazy
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         kwargs = dict(
@@ -233,6 +234,7 @@ class SerialTab(BaseTab):
         port = params.get("serial_port")
         baud = int(params.get("baud") or 115200)
         super().__init__(loop, tid, "serial", "%s@%d" % (port, baud))
+        import serial  # lazy
         self.ser = serial.Serial(
             port=port, baudrate=baud, bytesize=8, parity="N", stopbits=1,
             timeout=0.05, write_timeout=10)
