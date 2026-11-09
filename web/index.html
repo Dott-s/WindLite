@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WindLite</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+<div id="app">
+  <button id="btn-expand" title="展开会话侧栏">»</button>
+  <aside id="sidebar">
+    <div class="side-head">
+      <span class="logo"><span class="logo-ico">🌀</span>WindLite</span>
+      <button id="btn-collapse" title="收起/展开侧栏">«</button>
+    </div>
+    <div class="side-tabs">
+      <button class="side-tab active" data-side="sessions" title="连接历史 / 会话">🕘 历史</button>
+      <button class="side-tab" data-side="files" title="远程目录（跟随终端）">📁 目录</button>
+    </div>
+    <div class="side-pane" id="side-sessions">
+      <div class="quick">
+        <input id="quick-input" placeholder="user@host[:port]" spellcheck="false">
+        <button id="btn-quick-go" title="快速连接">→</button>
+      </div>
+      <div class="side-actions">
+        <button id="btn-new-session" class="btn small">＋ 新建会话</button>
+      </div>
+      <div id="session-tree"></div>
+    </div>
+    <div class="side-pane hidden" id="side-files">
+      <div id="side-files-host"></div>
+      <div id="side-files-empty">当前标签不是 SSH 会话<br>连接 SSH 后自动显示远程目录</div>
+    </div>
+  </aside>
+  <main id="main">
+    <div id="tabbar">
+      <div id="tabs"></div>
+      <div class="tabbar-actions">
+        <button id="btn-newtab" title="新建标签">＋▾</button>
+        <button id="btn-sftp" title="SFTP 面板">⇅</button>
+        <button id="btn-monitor" title="服务器监控">📊</button>
+        <button id="btn-transfers" title="文件传输">⇵<span class="tr-badge hidden">0</span></button>
+        <button id="btn-ai" title="AI 助手">🤖</button>
+        <button id="btn-search" title="搜索 (Ctrl+Shift+F)">🔍</button>
+        <button id="btn-settings" title="设置">⚙</button>
+      </div>
+    </div>
+    <div id="content">
+      <div id="content-left">
+        <div id="panes"></div>
+        <div id="transfers" class="hidden">
+          <div class="tr-head">
+            <span class="tr-title">文件传输</span>
+            <span class="tr-count"></span>
+            <span class="tr-head-actions">
+              <button id="tr-clear" title="清除已完成">清除已完成</button>
+              <button id="tr-hide" title="隐藏面板">×</button>
+            </span>
+          </div>
+          <div class="tr-list"></div>
+        </div>
+        <div id="monitor" class="hidden">
+          <div class="mon-head">
+            <span class="mon-title">📊 服务器监控</span>
+            <span class="mon-sub" id="mon-sub"></span>
+            <button id="mon-close" title="隐藏监控">×</button>
+          </div>
+          <div class="mon-body">
+            <div class="mon-cells" id="mon-cells"></div>
+          </div>
+        </div>
+      </div>
+      <aside id="ai-panel" class="hidden">
+        <div class="ai-head">
+          <span class="ai-title">🤖 AI 助手</span>
+          <span class="ai-head-actions">
+            <button id="ai-stop" title="终止任务">⏹</button>
+            <button id="ai-clear" title="清空对话">🗑</button>
+            <button id="ai-close" title="关闭面板">×</button>
+          </span>
+        </div>
+        <div class="ai-msgs" id="ai-msgs"></div>
+        <div class="ai-input">
+          <textarea id="ai-text" rows="2" placeholder="描述任务，AI 将执行命令完成操作…&#10;Ctrl+Enter 发送"></textarea>
+          <button id="ai-send" title="发送 (Ctrl+Enter)">➤</button>
+        </div>
+      </aside>
+    </div>
+    <div id="searchbar" class="hidden">
+      <input id="search-input" placeholder="搜索终端内容…" spellcheck="false">
+      <button id="search-prev" title="上一个">▲</button>
+      <button id="search-next" title="下一个">▼</button>
+      <button id="search-close" title="关闭">×</button>
+    </div>
+    <div id="statusbar">
+      <span id="status-left">就绪</span>
+      <span id="status-cwd" class="hidden" title="当前远程目录（跟随终端）"></span>
+      <span id="status-right"></span>
+    </div>
+  </main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<div id="ctx-root"></div>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script src="/vendor/addon-search.js"></script>
+<script src="/vendor/addon-web-links.js"></script>
+<script src="/vendor/addon-webgl.js"></script>
+<script src="/vendor/zmodem.js"></script>
+<script src="/js/app.js"></script>
+</body>
+</html>

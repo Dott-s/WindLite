@@ -1,0 +1,314 @@
+"""Tab implementations: SSH / local PTY / serial, with threaded readers
+that push output to attached aiohttp websockets."""
+import asyncio
+import threading
+import time
+
+import paramiko
+import serial
+
+
+class BaseTab:
+    def __init__(self, loop, tid, kind, title):
+        self.loop = loop
+        self.id = tid
+        self.kind = kind          # ssh | local | serial
+        self.title = title
+        self.status = "connecting"  # connecting | connected | closed
+        self.error = None
+        self.running = True
+        self.websockets = set()
+        self.write_lock = asyncio.Lock()
+        self._thread = None
+
+    # ---- output path (called from reader thread) ----
+    def _emit(self, data: bytes):
+        if not self.running or self.loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self.broadcast(data), self.loop)
+
+    async def broadcast(self, data: bytes):
+        for ws in list(self.websockets):
+            try:
+                await ws.send_bytes(data)
+            except Exception:
+                self.websockets.discard(ws)
+
+    async def send_control(self, obj: dict):
+        for ws in list(self.websockets):
+            try:
+                await ws.send_json(obj)
+            except Exception:
+                self.websockets.discard(ws)
+
+    def _finish(self, error=None):
+        if not self.running:
+            return
+        self.running = False
+        self.status = "closed"
+        self.error = str(error) if error else None
+        asyncio.run_coroutine_threadsafe(
+            self.send_control({"type": "closed", "error": self.error}), self.loop
+        )
+
+    def start_reader(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    # ---- IO interface (called via asyncio.to_thread) ----
+    def write(self, data: bytes):
+        raise NotImplementedError
+
+    def resize(self, cols, rows):
+        pass
+
+    def close(self):
+        self.running = False
+        self.status = "closed"
+
+    def info(self):
+        return {"id": self.id, "kind": self.kind, "title": self.title,
+                "status": self.status, "error": self.error}
+
+
+class SshTab(BaseTab):
+    def __init__(self, loop, tid, params):
+        super().__init__(loop, tid, "ssh",
+                         "%s@%s" % (params.get("username") or "root", params.get("host")))
+        self.params = params
+        self.client = None
+        self.chan = None
+        self._sftp = None
+
+    # blocking; run in a worker thread
+    def connect(self):
+        host = self.params.get("host")
+        port = int(self.params.get("port") or 22)
+        username = self.params.get("username") or "root"
+        password = self.params.get("password") or None
+        key_path = self.params.get("key_path") or None
+        passphrase = self.params.get("passphrase") or None
+
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        kwargs = dict(
+            hostname=host, port=port, username=username,
+            timeout=15, banner_timeout=15, auth_timeout=15,
+            allow_agent=True, look_for_keys=True,
+        )
+        if key_path:
+            kwargs["key_filename"] = key_path
+            kwargs["passphrase"] = passphrase
+            kwargs["look_for_keys"] = False
+            kwargs["allow_agent"] = False
+        elif password:
+            kwargs["password"] = password
+            kwargs["look_for_keys"] = False
+            kwargs["allow_agent"] = False
+        client.connect(**kwargs)
+        transport = client.get_transport()
+        transport.set_keepalive(30)
+        self.client = client
+        self.chan = client.invoke_shell(
+            term="xterm-256color",
+            width=int(self.params.get("cols") or 80),
+            height=int(self.params.get("rows") or 24),
+        )
+        self.status = "connected"
+        return self
+
+    def _run(self):
+        try:
+            while self.running:
+                try:
+                    data = self.chan.recv(8192)
+                except Exception as e:  # noqa: BLE001
+                    self._finish(e)
+                    return
+                if not data:
+                    break
+                self._emit(data)
+            self._finish()
+        finally:
+            self.close()
+
+    def write(self, data: bytes):
+        if self.chan:
+            self.chan.sendall(data)
+
+    def resize(self, cols, rows):
+        if self.chan:
+            try:
+                self.chan.resize_pty(cols, rows)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def sftp_client(self):
+        if self._sftp is None:
+            self._sftp = self.client.open_sftp()
+        return self._sftp
+
+    def close(self):
+        self.running = False
+        self.status = "closed"
+        try:
+            if self.chan:
+                self.chan.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.client:
+                self.client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class LocalTab(BaseTab):
+    SHELLS = {
+        "powershell": ["powershell.exe", "-NoLogo"],
+        "pwsh": ["pwsh.exe", "-NoLogo"],
+        "cmd": ["cmd.exe"],
+        "wsl": ["wsl.exe", "--cd", "~"],
+    }
+
+    def __init__(self, loop, tid, params):
+        shell = params.get("shell") or "powershell"
+        super().__init__(loop, tid, "local", shell)
+        from winpty import PtyProcess
+        argv = self.SHELLS.get(shell, self.SHELLS["powershell"])
+        self.proc = PtyProcess.spawn(argv, dimensions=(
+            int(params.get("rows") or 24), int(params.get("cols") or 80)))
+
+    def _run(self):
+        try:
+            while self.running:
+                try:
+                    s = self.proc.read(65536)
+                except Exception as e:  # noqa: BLE001
+                    self._finish(e)
+                    return
+                if s:
+                    self._emit(s.encode("utf-8", "replace"))
+                    continue
+                if not self.proc.isalive():
+                    # drain whatever is left
+                    try:
+                        while True:
+                            s = self.proc.read(65536)
+                            if not s:
+                                break
+                            self._emit(s.encode("utf-8", "replace"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._finish()
+                    return
+                time.sleep(0.02)
+        finally:
+            self.close()
+
+    def write(self, data: bytes):
+        if self.proc and self.proc.isalive():
+            try:
+                self.proc.write(data.decode("utf-8", "replace"))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def resize(self, cols, rows):
+        try:
+            self.proc.setwinsize(rows, cols)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self):
+        self.running = False
+        self.status = "closed"
+        try:
+            self.proc.terminate(force=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class SerialTab(BaseTab):
+    def __init__(self, loop, tid, params):
+        port = params.get("serial_port")
+        baud = int(params.get("baud") or 115200)
+        super().__init__(loop, tid, "serial", "%s@%d" % (port, baud))
+        self.ser = serial.Serial(
+            port=port, baudrate=baud, bytesize=8, parity="N", stopbits=1,
+            timeout=0.05, write_timeout=10)
+
+    def _run(self):
+        try:
+            while self.running:
+                try:
+                    data = self.ser.read(4096)
+                except Exception as e:  # noqa: BLE001
+                    self._finish(e)
+                    return
+                if data:
+                    self._emit(data)
+            self._finish()
+        finally:
+            self.close()
+
+    def write(self, data: bytes):
+        if self.ser and self.ser.is_open:
+            try:
+                self.ser.write(data)
+                self.ser.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def close(self):
+        self.running = False
+        self.status = "closed"
+        try:
+            if self.ser and self.ser.is_open:
+                self.ser.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class TabManager:
+    def __init__(self, loop=None):
+        self.loop = loop
+        self.tabs = {}
+        self._next = 1
+
+    def _new_id(self):
+        tid = self._next
+        self._next += 1
+        return tid
+
+    async def open_ssh(self, params):
+        tab = SshTab(self.loop, self._new_id(), params)
+        await asyncio.to_thread(tab.connect)
+        self.tabs[tab.id] = tab
+        tab.start_reader()
+        return tab
+
+    async def open_local(self, params):
+        tab = LocalTab(self.loop, self._new_id(), params)
+        self.tabs[tab.id] = tab
+        tab.status = "connected"
+        tab.start_reader()
+        return tab
+
+    async def open_serial(self, params):
+        tab = SerialTab(self.loop, self._new_id(), params)
+        self.tabs[tab.id] = tab
+        tab.status = "connected"
+        tab.start_reader()
+        return tab
+
+    def get(self, tid):
+        return self.tabs.get(tid)
+
+    def close(self, tid):
+        tab = self.tabs.pop(tid, None)
+        if tab:
+            tab.close()
+
+    def close_all(self):
+        for tid in list(self.tabs):
+            self.close(tid)

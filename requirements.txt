@@ -1,0 +1,4 @@
+paramiko>=3.4
+aiohttp>=3.9
+pyserial>=3.5
+pywinpty>=2.0

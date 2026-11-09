@@ -1,0 +1,946 @@
+"""WindLite - a lightweight open-source terminal (WindTerm alternative).
+
+Run:  python app.py          (auto-opens an Edge app window)
+      python app.py --browser   (open in default browser instead)
+"""
+import asyncio
+import json
+import os
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+
+from backend.store import SessionStore
+from backend.tabs import TabManager
+from backend import ai as aimod
+from backend import tray
+
+# pythonw (no-console) has no std streams; guard before anything prints
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")  # noqa: SIM115
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")  # noqa: SIM115
+
+ROOT = Path(__file__).parent
+WEB = ROOT / "web"
+STATE_FILE = Path.home() / ".windterm-lite" / "runtime.json"
+
+store = SessionStore()
+
+
+# --------------------------------------------------------------------------
+# helpers
+
+def json_error(msg, status=400):
+    return web.json_response({"error": str(msg)}, status=status)
+
+
+async def body_json(request):
+    try:
+        return await request.json()
+    except Exception as e:  # noqa: BLE001
+        raise web.HTTPBadRequest(text="bad json: %s" % e)
+
+
+def mode_string(mode):
+    is_dir = stat.S_ISDIR(mode)
+    perms = ""
+    for who in ("USR", "GRP", "OTH"):
+        for what, ch in (("R", "r"), ("W", "w"), ("X", "x")):
+            perms += ch if mode & getattr(stat, "S_I%s%s" % (what, who)) else "-"
+    return ("d" if is_dir else "-") + perms
+
+
+# --------------------------------------------------------------------------
+# API: sessions
+
+async def sessions_list(request):
+    return web.json_response(store.list())
+
+
+async def sessions_save(request):
+    data = await body_json(request)
+    sess = store.save(data)
+    return web.json_response(sess)
+
+
+async def sessions_delete(request):
+    store.delete(request.match_info["sid"])
+    return web.json_response({"ok": True})
+
+
+# --------------------------------------------------------------------------
+# API: connect / tabs
+
+async def connect(request):
+    params = await body_json(request)
+    kind = params.get("kind", "ssh")
+    tm = request.app["tabs"]
+    tab = None
+    try:
+        if kind == "ssh":
+            tab = await tm.open_ssh(params)
+        elif kind == "local":
+            tab = await tm.open_local(params)
+        elif kind == "serial":
+            tab = await tm.open_serial(params)
+        else:
+            return json_error("unknown kind: %s" % kind)
+    except Exception as e:  # noqa: BLE001
+        if tab is not None:
+            tab.close()
+        return json_error("connect failed: %s" % e, status=502)
+    return web.json_response(tab.info())
+
+
+async def tab_info(request):
+    tab = request.app["tabs"].get(int(request.match_info["tid"]))
+    if not tab:
+        return json_error("no such tab", 404)
+    return web.json_response(tab.info())
+
+
+async def tab_close(request):
+    request.app["tabs"].close(int(request.match_info["tid"]))
+    return web.json_response({"ok": True})
+
+
+async def tab_list(request):
+    return web.json_response([t.info() for t in request.app["tabs"].tabs.values()])
+
+
+async def serial_ports(request):
+    from serial.tools import list_ports
+    return web.json_response([
+        {"port": p.device, "desc": p.description or "", "hwid": p.hwid or ""}
+        for p in list_ports.comports()
+    ])
+
+
+def _detect_local_shells():
+    shells = [{"id": "powershell", "label": "PowerShell"},
+              {"id": "cmd", "label": "CMD"}]
+    if any(Path(p).name.lower() == "pwsh.exe" for p in os.environ.get("PATH", "").split(os.pathsep) if p):
+        shells.insert(0, {"id": "pwsh", "label": "PowerShell 7"})
+    if any(Path(p).name.lower() == "wsl.exe" for p in os.environ.get("PATH", "").split(os.pathsep) if p):
+        try:
+            r = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True,
+                               timeout=5)
+            if r.returncode == 0:
+                distros = [d.strip().replace("\x00", "") for d in
+                           r.stdout.decode("utf-16-le", "replace").splitlines()
+                           if d.strip().replace("\x00", "")]
+                if distros:
+                    shells.append({"id": "wsl", "label": "WSL: %s" % distros[0]})
+        except Exception:  # noqa: BLE001
+            pass
+    return shells
+
+
+async def local_shells(request):
+    return web.json_response(_detect_local_shells())
+
+
+# --------------------------------------------------------------------------
+# API: terminal websocket
+
+async def tab_ws(request):
+    tm = request.app["tabs"]
+    tab = tm.get(int(request.match_info["tid"]))
+    if not tab:
+        raise web.HTTPNotFound(text="no such tab")
+
+    ws = web.WebSocketResponse(autoping=True)
+    await ws.prepare(request)
+    tab.websockets.add(ws)
+    if tab.status == "connected":
+        await ws.send_json({"type": "ready", "tab": tab.info()})
+
+    try:
+        async for msg in ws:
+            if msg.type == web.WSMsgType.TEXT:
+                try:
+                    ctl = json.loads(msg.data)
+                except ValueError:
+                    continue
+                if ctl.get("type") == "resize":
+                    async with tab.write_lock:
+                        await asyncio.to_thread(tab.resize, int(ctl["cols"]), int(ctl["rows"]))
+            elif msg.type == web.WSMsgType.BINARY:
+                async with tab.write_lock:
+                    await asyncio.to_thread(tab.write, bytes(msg.data))
+            elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.ERROR):
+                break
+    finally:
+        tab.websockets.discard(ws)
+    return ws
+
+
+# --------------------------------------------------------------------------
+# API: SFTP
+
+def _ssh_tab_or_error(handler):
+    async def wrapped(request):
+        tm = request.app["tabs"]
+        tab = tm.get(int(request.match_info["tid"]))
+        if not tab or tab.kind != "ssh":
+            return json_error("not an ssh tab", 404)
+        return await handler(request, tab)
+    return wrapped
+
+
+def _sftp_list_sync(sftp, path):
+    sftp.chdir(path)
+    cwd = sftp.normalize(".")
+    out = []
+    for attr in sftp.listdir_attr(cwd):
+        out.append({
+            "name": attr.filename,
+            "size": attr.st_size,
+            "mode": mode_string(attr.st_mode or 0),
+            "is_dir": stat.S_ISDIR(attr.st_mode or 0),
+            "mtime": int(attr.st_mtime or 0),
+        })
+    out.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+    return {"cwd": cwd, "entries": out}
+
+
+@_ssh_tab_or_error
+async def sftp_list(request, tab):
+    path = request.query.get("path") or "."
+    try:
+        result = await asyncio.to_thread(_sftp_list_sync, tab.sftp_client(), path)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response(result)
+
+
+@_ssh_tab_or_error
+async def sftp_stat(request, tab):
+    """Validate/normalize a remote path (used by follow-terminal-directory)."""
+    path = request.query.get("path") or "."
+    if not path:
+        return json_error("empty path")
+
+    def _stat(sftp):
+        st = sftp.stat(path)
+        return {"path": sftp.normalize(path),
+                "is_dir": stat.S_ISDIR(st.st_mode or 0)}
+    try:
+        result = await asyncio.to_thread(_stat, tab.sftp_client())
+    except FileNotFoundError:
+        return json_error("路径不存在: %s" % path)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response(result)
+
+
+# Probe the interactive shell's real cwd via /proc, without touching the
+# terminal: walk from the exec channel up to our sshd, then find the
+# tty-attached session shell and readlink its /proc/<pid>/cwd.
+CWD_PROBE = r"""
+P=$$
+while [ "$P" -gt 1 ] 2>/dev/null; do
+  C=$(cat /proc/$P/comm 2>/dev/null)
+  case "$C" in sshd*) break;; esac
+  P=$(awk '{print $4}' /proc/$P/stat 2>/dev/null)
+  case "$P" in ''|*[!0-9]*) P=1;; esac
+done
+if [ "$P" -le 1 ] 2>/dev/null; then exit 0; fi
+CH=$(ps -eo pid,ppid,tty --no-headers 2>/dev/null | awk -v r="$P" '$2==r && $3!="?" {print $1}' | tail -1)
+[ -n "$CH" ] || exit 0
+CUR="$CH"
+while :; do
+  NXT=""
+  for k in $(ps -eo pid,ppid,comm --no-headers 2>/dev/null | awk -v p="$CUR" \
+      '$2==p && ($3=="bash"||$3=="-bash"||$3=="zsh"||$3=="sh"||$3=="dash"||$3=="ksh"||$3=="fish") {print $1}'); do
+    NXT="$k"
+  done
+  [ -n "$NXT" ] || break
+  CUR="$NXT"
+done
+readlink /proc/$CUR/cwd 2>/dev/null
+"""
+
+
+@_ssh_tab_or_error
+async def sftp_cwd(request, tab):
+    """Report the interactive shell's current working directory."""
+    def _probe():
+        stdin, stdout, stderr = tab.client.exec_command(CWD_PROBE, timeout=10)
+        stdout.channel.settimeout(10)
+        out = stdout.read().decode("utf-8", "replace").strip()
+        return out.splitlines()[-1].strip() if out else ""
+    try:
+        cwd = await asyncio.to_thread(_probe)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    if not cwd.startswith("/"):
+        return json_error("无法探测当前目录（不支持的系统？）")
+    return web.json_response({"cwd": cwd})
+
+
+# --------------------------------------------------------------------------
+# remote server monitoring (MobaXterm-style bottom bar)
+
+MONITOR_CMD = r'''
+echo "ts $(date +%s%3N 2>/dev/null || date +%s000)"
+awk '/^cpu /{print "cpu "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9}' /proc/stat 2>/dev/null
+awk '/^MemTotal:/{print "mem_total "$2} /^MemAvailable:/{print "mem_avail "$2}
+     /^MemFree:/{print "mem_free "$2} /^SwapTotal:/{print "swap_total "$2} /^SwapFree:/{print "swap_free "$2}' /proc/meminfo 2>/dev/null
+echo "load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+echo "uptime $(cut -d. -f1 /proc/uptime 2>/dev/null)"
+awk 'NR>2 && $1!="lo:" {gsub(/:/,"",$1); print "net "$1" "$2" "$10}' /proc/net/dev 2>/dev/null
+df -kP / 2>/dev/null | awk 'NR==2{print "disk "$2" "$3" "$4}'
+. /etc/os-release 2>/dev/null; echo "os ${PRETTY_NAME:-Linux}"
+echo "cores $(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 0)"
+echo "host $(hostname 2>/dev/null)"
+'''
+
+_MON_PREV = {}  # tab id -> previous parsed sample
+
+
+def _parse_monitor(out):
+    d = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0]
+        try:
+            if key == "cpu":
+                d["cpu"] = [int(x) for x in parts[1:9]]
+            elif key in ("mem_total", "mem_avail", "mem_free",
+                         "swap_total", "swap_free", "uptime", "cores"):
+                d[key] = int(parts[1])
+            elif key == "ts":
+                d["ts"] = int(parts[1])
+            elif key == "load":
+                d["load"] = [float(x) for x in parts[1:4]]
+            elif key == "net":
+                d.setdefault("net", {})[parts[1]] = (int(parts[2]), int(parts[3]))
+            elif key == "disk":
+                d["disk"] = tuple(int(x) for x in parts[1:4])  # kB total/used/avail
+            elif key == "os":
+                d["os"] = " ".join(parts[1:])
+            elif key == "host":
+                d["host"] = " ".join(parts[1:])
+        except (ValueError, IndexError):
+            pass
+    return d
+
+
+@_ssh_tab_or_error
+async def tab_monitor(request, tab):
+    """One monitoring sample: CPU %, memory, swap, disk, load, net rates."""
+    def _run():
+        stdin, stdout, stderr = tab.client.exec_command(MONITOR_CMD, timeout=10)
+        stdout.channel.settimeout(10)
+        return stdout.read().decode("utf-8", "replace")
+    try:
+        out = await asyncio.to_thread(_run)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    cur = _parse_monitor(out)
+    if "cpu" not in cur or "mem_total" not in cur:
+        return json_error("无法读取远程系统信息")
+    prev = _MON_PREV.get(tab.id)
+    _MON_PREV[tab.id] = cur
+
+    # CPU % from /proc/stat jiffy deltas
+    cpu_pct = None
+    if prev and prev.get("cpu") and cur.get("ts", 0) > prev.get("ts", 0):
+        t1, t2 = sum(prev["cpu"]), sum(cur["cpu"])
+        i1 = prev["cpu"][3] + prev["cpu"][4]
+        i2 = cur["cpu"][3] + cur["cpu"][4]
+        if t2 > t1:
+            cpu_pct = round(max(0.0, min(100.0, 100.0 * (1 - (i2 - i1) / (t2 - t1)))), 1)
+
+    # network rates from counter deltas
+    rx_bps = tx_bps = 0
+    if prev and prev.get("net") and cur.get("net"):
+        dt = max(0.001, (cur["ts"] - prev["ts"]) / 1000.0)
+        for iface, (rx, tx) in cur["net"].items():
+            p = prev["net"].get(iface)
+            if p and rx >= p[0]:
+                rx_bps += (rx - p[0]) / dt
+                tx_bps += (tx - p[1]) / dt
+
+    mt = cur["mem_total"] * 1024
+    ma = (cur.get("mem_avail", cur.get("mem_free", 0))) * 1024
+    st = cur.get("swap_total", 0) * 1024
+    sf = cur.get("swap_free", st // 1024) * 1024
+    disk = cur.get("disk")
+    res = {
+        "host": cur.get("host", ""),
+        "os": cur.get("os", ""),
+        "cores": cur.get("cores", 0),
+        "uptime": cur.get("uptime", 0),
+        "cpu_pct": cpu_pct,
+        "mem_total": mt, "mem_used": mt - ma,
+        "mem_pct": round(100.0 * (mt - ma) / mt, 1) if mt else 0,
+        "swap_total": st, "swap_used": st - sf,
+        "load": cur.get("load"),
+        "net": {"rx": round(rx_bps, 1), "tx": round(tx_bps, 1)},
+        "disk": {"total": disk[0] * 1024, "used": disk[1] * 1024,
+                 "pct": round(100.0 * disk[1] / disk[0], 1) if disk and disk[0] else 0}
+        if disk else None,
+    }
+    return web.json_response(res)
+
+
+@_ssh_tab_or_error
+async def sftp_mkdir(request, tab):
+    data = await body_json(request)
+    try:
+        await asyncio.to_thread(tab.sftp_client().mkdir, data["path"])
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response({"ok": True})
+
+
+@_ssh_tab_or_error
+async def sftp_rm(request, tab):
+    data = await body_json(request)
+    path = data.get("path", "")
+    try:
+        sftp = tab.sftp_client()
+
+        def _rm():
+            try:
+                sftp.remove(path)
+            except IOError:
+                _rmtree(sftp, path)
+
+        await asyncio.to_thread(_rm)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response({"ok": True})
+
+
+def _rmtree(sftp, path):
+    for attr in sftp.listdir_attr(path):
+        child = path.rstrip("/") + "/" + attr.filename
+        if stat.S_ISDIR(attr.st_mode or 0):
+            _rmtree(sftp, child)
+        else:
+            sftp.remove(child)
+    sftp.rmdir(path)
+
+
+@_ssh_tab_or_error
+async def sftp_rename(request, tab):
+    data = await body_json(request)
+    try:
+        await asyncio.to_thread(tab.sftp_client().rename, data["from"], data["to"])
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response({"ok": True})
+
+
+@_ssh_tab_or_error
+async def sftp_upload(request, tab):
+    dirpath = request.query.get("dir") or "."
+    name = request.query.get("name") or "upload.bin"
+    remote = dirpath.rstrip("/") + "/" + name
+    sftp = tab.sftp_client()
+
+    def open_remote():
+        return sftp.open(remote, "wb")
+
+    try:
+        f = await asyncio.to_thread(open_remote)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    total = 0
+    t0 = time.time()
+    aborted = False
+    expected = request.content_length or 0
+    try:
+        while True:
+            chunk = await request.content.read(256 * 1024)
+            if not chunk:
+                break
+            await asyncio.to_thread(f.write, chunk)
+            total += len(chunk)
+    except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
+        aborted = True
+    finally:
+        try:
+            await asyncio.to_thread(f.close)
+        except Exception:  # noqa: BLE001
+            pass
+    if aborted or (expected and total < expected):
+        # client canceled mid-transfer: remove the partial remote file
+        try:
+            await asyncio.to_thread(sftp.remove, remote)
+        except Exception:  # noqa: BLE001
+            pass
+        return json_error("上传已取消", 499)
+    return web.json_response({"ok": True, "bytes": total,
+                              "seconds": round(time.time() - t0, 2)})
+
+
+@_ssh_tab_or_error
+async def sftp_download(request, tab):
+    path = request.query.get("path")
+    if not path:
+        return json_error("missing path")
+    sftp = tab.sftp_client()
+    try:
+        st = await asyncio.to_thread(sftp.stat, path)
+        if stat.S_ISDIR(st.st_mode or 0):
+            return json_error("is a directory")
+        f = await asyncio.to_thread(sftp.open, path, "rb")
+    except Exception as e:  # noqa: BLE001
+        return json_error(e, 404)
+    resp = web.StreamResponse()
+    resp.content_length = st.st_size
+    name = path.rsplit("/", 1)[-1]
+    resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % name.replace('"', "")
+    await resp.prepare(request)
+    try:
+        while True:
+            chunk = await asyncio.to_thread(f.read, 256 * 1024)
+            if not chunk:
+                break
+            await resp.write(chunk)
+        await asyncio.to_thread(f.close)
+    except Exception:  # noqa: BLE001
+        pass
+    return resp
+
+
+# --------------------------------------------------------------------------
+# API: AI assistant
+
+async def ai_config_get(request):
+    return web.json_response(aimod.load_config())
+
+
+async def ai_config_post(request):
+    data = await body_json(request)
+    cfg = aimod.save_config(data)
+    cfg = dict(cfg)
+    return web.json_response(cfg)
+
+
+async def ai_config_test(request):
+    cfg = aimod.load_config()
+    if not aimod.config_valid(cfg):
+        return web.json_response({"ok": False, "error": "请先配置 API 地址 / Key / 模型"})
+    try:
+        if cfg["mode"] == "opencode":
+            out = await aimod.opencode_run("只回复两个字：连接成功", cfg.get("model"))
+            return web.json_response({"ok": True, "reply": out[:300]})
+        reply = await aimod.chat_completion(
+            cfg, [{"role": "user", "content": "只回复四个字：连接成功"}], timeout=30)
+        return web.json_response({"ok": True, "reply": reply[:300]})
+    except Exception as e:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(e)})
+
+
+async def ai_models(request):
+    """Fetch the model list from an OpenAI-compatible gateway."""
+    data = await body_json(request)
+    base_url = (data.get("base_url") or "").strip().rstrip("/")
+    api_key = (data.get("api_key") or "").strip()
+    if not base_url or not api_key:
+        return json_error("请先填写 API 地址和 Key")
+    url = base_url + "/models"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                    url,
+                    headers={"Authorization": "Bearer " + api_key},
+                    timeout=aiohttp.ClientTimeout(total=25)) as r:
+                text = await r.text()
+                if r.status != 200:
+                    try:
+                        msg = json.loads(text).get("error", {})
+                        msg = msg.get("message", text[:200]) if isinstance(msg, dict) else str(msg)
+                    except Exception:  # noqa: BLE001
+                        msg = text[:200]
+                    return json_error("网关返回 %s: %s" % (r.status, msg))
+                payload = json.loads(text)
+                items = payload.get("data") or payload.get("models") or []
+                ids = sorted({m["id"] for m in items
+                              if isinstance(m, dict) and m.get("id")})
+                return web.json_response({"models": ids[:500]})
+    except aiohttp.ClientError as e:
+        return json_error("连接失败: %s" % e)
+    except ValueError:
+        return json_error("网关响应不是 JSON（确认地址以 /v1 结尾？）")
+
+
+async def ai_oc_models(request):
+    """List models from the local opencode CLI."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "opencode", "models",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines()]
+        models = sorted({ln for ln in lines
+                         if ln and not ln.startswith(("USAGE", "DESCRIPTION", "FLAGS", "-"))})
+        return web.json_response({"models": models[:500]})
+    except FileNotFoundError:
+        return json_error("未找到 opencode 命令")
+    except Exception as e:  # noqa: BLE001
+        return json_error(str(e))
+
+
+async def agent_exec(tab, cmd):
+    """Run a command for the AI agent. Returns (output, exit_code) or raises."""
+    if tab is None:
+        raise RuntimeError("没有可用的会话标签")
+    if tab.kind == "ssh":
+        def _exec():
+            stdin, stdout, stderr = tab.client.exec_command(cmd, timeout=90)
+            stdout.channel.settimeout(90)
+            out = stdout.read().decode("utf-8", "replace")
+            err = stderr.read().decode("utf-8", "replace")
+            code = stdout.channel.recv_exit_status()
+            combined = out
+            if err:
+                combined += ("\n" if out else "") + err
+            return combined[:60000], code
+        return await asyncio.to_thread(_exec)
+    if tab.kind == "local":
+        import subprocess
+        def _exec():
+            r = subprocess.run(cmd, shell=True, capture_output=True, timeout=90)
+            out = aimod.decode_bytes(r.stdout)
+            err = aimod.decode_bytes(r.stderr)
+            combined = out + ("\n" + err if err else "")
+            return combined[:60000], r.returncode
+        return await asyncio.to_thread(_exec)
+    raise RuntimeError("串口会话不支持命令执行")
+
+
+async def ai_ws(request):
+    ws = web.WebSocketResponse(autoping=True)
+    await ws.prepare(request)
+    history = []          # [{role, content}]
+    pending_confirms = {}  # id -> Future(bool)
+    stop_flag = False
+
+    async def send(obj):
+        try:
+            await ws.send_json(obj)
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def request_confirm(cid, command):
+        fut = asyncio.get_running_loop().create_future()
+        pending_confirms[cid] = fut
+        await send({"type": "confirm", "id": cid, "command": command})
+        try:
+            return await asyncio.wait_for(fut, 300)
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            pending_confirms.pop(cid, None)
+
+    async def run_agent(req):
+        nonlocal stop_flag
+        cfg = aimod.load_config()
+        if not aimod.config_valid(cfg):
+            await send({"type": "error", "error": "AI 未配置：请在设置中填写 API 地址 / Key / 模型（或选择本地 opencode 模式）"})
+            await send({"type": "done"})
+            return
+
+        tab = request.app["tabs"].get(int(req.get("tab_id") or 0))
+        user_text = (req.get("text") or "").strip()
+        term_ctx = (req.get("term_context") or "").strip()
+        if not user_text:
+            await send({"type": "error", "error": "消息为空"})
+            await send({"type": "done"})
+            return
+
+        content = user_text
+        if term_ctx:
+            content += "\n\n--- 终端最近输出 ---\n" + term_ctx[-6000:]
+
+        history.append({"role": "user", "content": content})
+
+        try:
+            if cfg["mode"] == "opencode":
+                await send({"type": "thinking"})
+                out = await aimod.opencode_run(
+                    user_text + ("\n\n终端最近输出：\n" + term_ctx[-3000:] if term_ctx else ""),
+                    cfg.get("model"))
+                history.append({"role": "assistant", "content": out})
+                await send({"type": "answer", "text": out or "(空响应)"})
+                return
+
+            messages = [{"role": "system",
+                         "content": aimod.AGENT_SYSTEM_PROMPT.format(
+                             kind=tab.kind if tab else "none",
+                             title=tab.title if tab else "无")}] + history[-24:]
+
+            for _step in range(8):
+                if stop_flag:
+                    await send({"type": "answer", "text": "⏹ 已按用户要求终止任务。"})
+                    break
+                await send({"type": "thinking"})
+                reply = await aimod.chat_completion(cfg, messages)
+                cmd = aimod.parse_command(reply)
+                if cmd is None:
+                    history.append({"role": "assistant", "content": reply})
+                    await send({"type": "answer", "text": reply or "(空响应)"})
+                    break
+
+                if cfg.get("confirm", True):
+                    allowed = await request_confirm("c%d" % _step, cmd)
+                    if stop_flag:
+                        await send({"type": "answer", "text": "⏹ 已终止任务。"})
+                        break
+                    if not allowed:
+                        messages.append({"role": "assistant", "content": reply})
+                        messages.append({"role": "user",
+                                         "content": "（用户拒绝执行该命令。请解释原因，或换一种方案；不需要命令时直接给出最终回答。）"})
+                        await send({"type": "cmd_skip", "id": "c%d" % _step, "command": cmd})
+                        continue
+
+                await send({"type": "cmd", "id": "c%d" % _step, "command": cmd})
+                try:
+                    output, code = await agent_exec(tab, cmd)
+                    await send({"type": "cmd_output", "id": "c%d" % _step,
+                                "output": output[:12000], "code": code})
+                except Exception as e:  # noqa: BLE001
+                    output, code = "执行失败: %s" % e, -1
+                    await send({"type": "cmd_output", "id": "c%d" % _step,
+                                "output": str(output), "code": code})
+                messages.append({"role": "assistant", "content": reply})
+                messages.append({"role": "user",
+                                 "content": "命令输出（退出码 %s，已截断）：\n%s" % (code, output[:9000])})
+            else:
+                await send({"type": "answer", "text": "（达到最大步数限制，任务暂停。可以继续发送消息让它接着做。）"})
+                history.append({"role": "assistant", "content": "(达到步数上限)"})
+        except Exception as e:  # noqa: BLE001
+            await send({"type": "error", "error": str(e)})
+        finally:
+            await send({"type": "done"})
+
+    task = None
+    try:
+        async for msg in ws:
+            if msg.type != web.WSMsgType.TEXT:
+                break
+            try:
+                req = json.loads(msg.data)
+            except ValueError:
+                continue
+            action = req.get("action")
+            if action == "chat":
+                if task and not task.done():
+                    await send({"type": "error", "error": "上一个任务还在进行中…"})
+                    continue
+                stop_flag = False
+                task = asyncio.ensure_future(run_agent(req))
+            elif action == "confirm":
+                fut = pending_confirms.get(req.get("id"))
+                if fut and not fut.done():
+                    fut.set_result(bool(req.get("allow")))
+            elif action == "stop":
+                stop_flag = True
+                fut = pending_confirms.get(req.get("id"))
+                if fut and not fut.done():
+                    fut.set_result(False)
+            elif action == "clear":
+                history.clear()
+                await send({"type": "cleared"})
+    finally:
+        stop_flag = True
+        for fut in pending_confirms.values():
+            if not fut.done():
+                fut.set_result(False)
+        if task and not task.done():
+            task.cancel()
+    return ws
+
+
+# --------------------------------------------------------------------------
+# app keepalive websocket: when the UI window closes (and stays closed for a
+# while), the server exits so no SSH sessions are left dangling.
+
+app_wss = set()
+
+
+async def app_ws(request):
+    ws = web.WebSocketResponse(autoping=True, heartbeat=20)
+    await ws.prepare(request)
+    app_wss.add(ws)
+    try:
+        async for msg in ws:
+            if msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.ERROR):
+                break
+    finally:
+        app_wss.discard(ws)
+    return ws
+
+
+def _write_state(port):
+    try:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(
+            json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _clear_state():
+    try:
+        if STATE_FILE.exists():
+            STATE_FILE.unlink()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def shutdown():
+    """Unified exit: clear state file + tray icon, then die."""
+    _clear_state()
+    tray.stop()
+    os._exit(0)
+
+
+async def watchdog(app):
+    start = time.time()
+    idle_since = None
+    while True:
+        await asyncio.sleep(5)
+        tabs = app["tabs"].tabs
+        attached = bool(app_wss) or any(t.websockets for t in tabs.values())
+        if attached:
+            idle_since = None
+            continue
+        if idle_since is None:
+            idle_since = time.time()
+        elif time.time() - idle_since > 15 and time.time() - start > 30:
+            print("UI closed, exiting.")
+            shutdown()
+
+
+# --------------------------------------------------------------------------
+# app bootstrap
+
+def pick_port():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def find_edge():
+    for cand in (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def open_window(url, prefer_app=False):
+    if os.environ.get("WLITE_NO_WINDOW"):
+        print("no-window mode:", url)
+        return
+    if prefer_app:
+        edge = find_edge()
+        if edge:
+            subprocess.Popen([
+                edge, "--app=%s" % url, "--window-size=1400,900",
+                "--user-data-dir=%s" % (Path.home() / ".windterm-lite" / "edge-profile"),
+            ])
+            return
+    webbrowser.open(url)
+
+
+async def on_startup(app):
+    app["tabs"].loop = asyncio.get_running_loop()
+    asyncio.get_running_loop().create_task(watchdog(app))
+
+
+def make_app(port):
+    app = web.Application(client_max_size=1024 ** 3)  # 1GB uploads
+    app["tabs"] = TabManager()
+    app.router.add_get("/", lambda r: web.FileResponse(WEB / "index.html"))
+    app.router.add_static("/css/", WEB / "css")
+    app.router.add_static("/js/", WEB / "js")
+    app.router.add_static("/vendor/", WEB / "vendor")
+
+    app.router.add_get("/api/sessions", sessions_list)
+    app.router.add_post("/api/sessions", sessions_save)
+    app.router.add_delete("/api/sessions/{sid}", sessions_delete)
+
+    app.router.add_post("/api/connect", connect)
+    app.router.add_get("/api/tabs", tab_list)
+    app.router.add_get("/api/tabs/{tid}", tab_info)
+    app.router.add_delete("/api/tabs/{tid}", tab_close)
+    app.router.add_get("/api/serial/ports", serial_ports)
+    app.router.add_get("/api/local/shells", local_shells)
+
+    app.router.add_get("/ws/tab/{tid}", tab_ws)
+    app.router.add_get("/ws/app", app_ws)
+    app.router.add_get("/ws/ai", ai_ws)
+
+    app.router.add_get("/api/ai/config", ai_config_get)
+    app.router.add_post("/api/ai/config", ai_config_post)
+    app.router.add_post("/api/ai/test", ai_config_test)
+    app.router.add_post("/api/ai/models", ai_models)
+    app.router.add_get("/api/ai/oc-models", ai_oc_models)
+
+    app.router.add_get("/api/tabs/{tid}/sftp/list", sftp_list)
+    app.router.add_get("/api/tabs/{tid}/sftp/stat", sftp_stat)
+    app.router.add_get("/api/tabs/{tid}/sftp/cwd", sftp_cwd)
+    app.router.add_get("/api/tabs/{tid}/monitor", tab_monitor)
+    app.router.add_post("/api/tabs/{tid}/sftp/mkdir", sftp_mkdir)
+    app.router.add_post("/api/tabs/{tid}/sftp/rm", sftp_rm)
+    app.router.add_post("/api/tabs/{tid}/sftp/rename", sftp_rename)
+    app.router.add_post("/api/tabs/{tid}/sftp/upload", sftp_upload)
+    app.router.add_get("/api/tabs/{tid}/sftp/download", sftp_download)
+    return app
+
+
+async def on_cleanup(app):
+    app["tabs"].close_all()
+    _clear_state()
+    tray.stop()
+
+
+def main():
+    port = pick_port()
+    use_app_window = "--app" in sys.argv   # default: open in the default browser
+    app = make_app(port)
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    url = "http://127.0.0.1:%d" % port
+    print("WindLite running at %s" % url)
+    _write_state(port)
+    tray.start(url, on_quit=shutdown)
+
+    def _open():
+        time.sleep(0.5)
+        try:
+            open_window(url, prefer_app=use_app_window)
+        except Exception as e:  # noqa: BLE001
+            print("window open failed:", e)
+
+    threading.Thread(target=_open, daemon=True).start()
+    web.run_app(app, host="127.0.0.1", port=port, print=None,
+                access_log=None, shutdown_timeout=1)
+
+
+if __name__ == "__main__":
+    main()

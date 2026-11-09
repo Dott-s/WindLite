@@ -1,0 +1,2049 @@
+/* WindLite - lightweight terminal (WindTerm alternative)
+   Requires globals: Terminal, FitAddon, SearchAddon, WebLinksAddon, WebglAddon, Zmodem */
+"use strict";
+
+/* ============================ helpers ============================ */
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const enc = new TextEncoder();
+
+async function api(method, url, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  let data = null;
+  try { data = await res.json(); } catch (_) { /* no body */ }
+  if (!res.ok) throw new Error((data && data.error) || (res.status + " " + res.statusText));
+  return data;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function fmtSize(n) {
+  if (n == null) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
+}
+function fmtRate(bps) {
+  if (bps == null) return "-";
+  return fmtSize(bps) + "/s";
+}
+function fmtUptime(s) {
+  if (!s) return "-";
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return d + " 天 " + h + " 小时";
+  if (h > 0) return h + " 小时 " + m + " 分";
+  return m + " 分钟";
+}
+function fmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function debounce(fn, ms) {
+  let t = null;
+  return function (...a) { clearTimeout(t); t = setTimeout(() => fn.apply(this, a), ms); };
+}
+
+/* ---------- toast ---------- */
+function toast(msg, type = "info", ms = 3500) {
+  const t = el("div", "toast " + type, msg);
+  $("#toast-root").append(t);
+  setTimeout(() => { t.style.opacity = "0"; t.style.transition = "opacity .3s"; }, ms - 300);
+  setTimeout(() => t.remove(), ms);
+}
+
+/* ---------- modal ---------- */
+function openModal(html) {
+  const backdrop = el("div", "modal-backdrop");
+  const m = el("div", "modal");
+  m.innerHTML = html;
+  backdrop.append(m);
+  $("#modal-root").append(backdrop);
+  backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) closeModal(); });
+  const closeBtn = $(".m-close", m);
+  if (closeBtn) closeBtn.addEventListener("click", closeModal);
+  return { backdrop, modal: m, close: closeModal };
+}
+function closeModal() {
+  const b = $("#modal-root .modal-backdrop");
+  if (b) b.remove();
+}
+
+function promptModal(title, label, value = "") {
+  return new Promise((resolve) => {
+    const { backdrop, modal } = openModal(`
+      <div class="modal-head"><span>${title}</span><button class="m-close">×</button></div>
+      <div class="modal-body">
+        <div class="form-row"><label>${label}</label><input class="pm-input" spellcheck="false"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn pm-cancel">取消</button>
+        <button class="btn primary pm-ok">确定</button>
+      </div>`);
+    const input = $(".pm-input", modal);
+    input.value = value;
+    setTimeout(() => { input.focus(); input.select(); }, 50);
+    const done = (v) => { backdrop.remove(); resolve(v); };
+    $(".pm-ok", modal).addEventListener("click", () => done(input.value.trim() || null));
+    $(".pm-cancel", modal).addEventListener("click", () => done(null));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") done(input.value.trim() || null);
+      if (e.key === "Escape") done(null);
+    });
+  });
+}
+
+function confirmModal(text) {
+  return new Promise((resolve) => {
+    const { backdrop, modal } = openModal(`
+      <div class="modal-head"><span>确认</span><button class="m-close">×</button></div>
+      <div class="modal-body">${text}</div>
+      <div class="modal-foot">
+        <button class="btn cf-no">取消</button>
+        <button class="btn danger cf-yes">确认</button>
+      </div>`);
+    $(".cf-yes", modal).addEventListener("click", () => { backdrop.remove(); resolve(true); });
+    $(".cf-no", modal).addEventListener("click", () => { backdrop.remove(); resolve(false); });
+  });
+}
+
+/* ---------- context menu ---------- */
+function showCtx(x, y, items) {
+  hideCtx();
+  const menu = el("div", "ctxmenu");
+  for (const it of items) {
+    if (it === "-") { menu.append(el("div", "ctx-sep")); continue; }
+    const item = el("div", "ctx-item" + (it.danger ? " danger" : ""), it.label);
+    item.addEventListener("click", () => { hideCtx(); it.action(); });
+    menu.append(item);
+  }
+  $("#ctx-root").append(menu);
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, innerWidth - r.width - 6) + "px";
+  menu.style.top = Math.min(y, innerHeight - r.height - 6) + "px";
+}
+function hideCtx() { $("#ctx-root").innerHTML = ""; }
+document.addEventListener("mousedown", (e) => { if (!e.target.closest(".ctxmenu")) hideCtx(); });
+window.addEventListener("blur", hideCtx);
+
+/* ============================ settings ============================ */
+const DEFAULT_SETTINGS = {
+  fontSize: 14,
+  fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace",
+  scrollback: 5000,
+  theme: "dark",
+};
+const XTERM_THEMES = {
+  dark: {
+    background: "#16181d", foreground: "#cfd3da", cursor: "#e8e9ec", cursorAccent: "#16181d",
+    selectionBackground: "#334d6d",
+    black: "#1c1e22", red: "#e06c75", green: "#98c379", yellow: "#e5c07b",
+    blue: "#61afef", magenta: "#c678dd", cyan: "#56b6c2", white: "#d7dae0",
+    brightBlack: "#5c6370", brightRed: "#e06c75", brightGreen: "#98c379", brightYellow: "#e5c07b",
+    brightBlue: "#61afef", brightMagenta: "#c678dd", brightCyan: "#56b6c2", brightWhite: "#ffffff",
+  },
+  light: {
+    background: "#ffffff", foreground: "#33363d", cursor: "#33363d", cursorAccent: "#ffffff",
+    selectionBackground: "#b4d5fe",
+    black: "#1c1e22", red: "#c4554d", green: "#3f8b42", yellow: "#a37717",
+    blue: "#2f6fd8", magenta: "#9a4fd8", cyan: "#2b8ba8", white: "#494c53",
+    brightBlack: "#5c6370", brightRed: "#c4554d", brightGreen: "#3f8b42", brightYellow: "#a37717",
+    brightBlue: "#2f6fd8", brightMagenta: "#9a4fd8", brightCyan: "#2b8ba8", brightWhite: "#1c1e22",
+  },
+};
+function loadSettings() {
+  let s = {};
+  try { s = JSON.parse(localStorage.getItem("windlite.settings") || "{}"); } catch (_) { }
+  return Object.assign({}, DEFAULT_SETTINGS, s);
+}
+const settings = loadSettings();
+function saveSettings() { localStorage.setItem("windlite.settings", JSON.stringify(settings)); }
+
+/* ============================ app state ============================ */
+const app = {
+  tabs: new Map(),      // id -> TermTab
+  activeId: null,
+  sessions: [],
+  shells: [{ id: "powershell", label: "PowerShell" }, { id: "cmd", label: "CMD" }],
+};
+function activeTab() { return app.tabs.get(app.activeId); }
+
+/* ============================ transfer manager ============================ */
+const transfers = new (class TransferManager {
+  constructor() {
+    this.items = [];
+    this.maxConcurrent = 3;
+    this.el = $("#transfers");
+    this.list = $(".tr-list", this.el);
+    this._empty();
+    $("#tr-clear").addEventListener("click", () => this.clearDone());
+    $("#tr-hide").addEventListener("click", () => this.hide());
+  }
+  _empty() {
+    this.list.innerHTML = "";
+    this.list.append(el("div", "tr-empty",
+      "暂无传输任务 — 在 SFTP 面板上传/下载，或把文件直接拖到终端窗口"));
+  }
+  show() { this.el.classList.remove("hidden"); }
+  hide() { this.el.classList.add("hidden"); }
+  isVisible() { return !this.el.classList.contains("hidden"); }
+  activeCount() { return this.items.filter((i) => i.status === "active" || i.status === "queued").length; }
+
+  refreshHead() {
+    const n = this.activeCount();
+    $(".tr-count", this.el).innerHTML = n ? `<em>${n}</em> 个任务进行中` : "";
+    const badge = $("#btn-transfers .tr-badge");
+    badge.textContent = n;
+    badge.classList.toggle("hidden", !n);
+  }
+
+  _row(item) {
+    const row = el("div", "tr-item");
+    item.row = row;
+    const dir = el("span", "tr-dir " + (item.direction === "up" ? "up" : "down"),
+      item.direction === "up" ? "↑" : "↓");
+    const nm = el("span", "tr-name");
+    nm.title = item.path || item.name;
+    nm.append(el("span", "tr-host", item.tab.title), item.name);
+    const bar = el("div", "tr-bar");
+    item.fill = el("div", "tr-fill");
+    bar.append(item.fill);
+    item.meta = el("span", "tr-meta", "");
+    item.statusEl = el("span", "tr-status", "排队中");
+    const btn = el("button", "", "×");
+    btn.addEventListener("click", () => {
+      if (item.status === "active" || item.status === "queued") {
+        item.cancel();
+      } else {
+        row.remove();
+        this.items = this.items.filter((x) => x !== item);
+        if (!this.items.length) this._empty();
+      }
+    });
+    row.append(dir, nm, bar, item.meta, item.statusEl, btn);
+    return row;
+  }
+
+  add(item) {
+    if (!this.items.length) this.list.innerHTML = "";
+    item.status = "queued";
+    item.transferred = 0; item.speed = 0;
+    item._t0 = 0; item._lastTick = 0; item._lastBytes = 0;
+    this.items.push(item);
+    this.list.append(this._row(item));
+    this.refreshHead();
+    this.show();
+    this._pump();
+  }
+
+  _pump() {
+    let active = this.items.filter((i) => i.status === "active").length;
+    for (const it of this.items) {
+      if (active >= this.maxConcurrent) break;
+      if (it.status !== "queued") continue;
+      active++;
+      this._start(it);
+    }
+    this.refreshHead();
+  }
+
+  async _start(item) {
+    item.status = "active";
+    item._t0 = performance.now();
+    item._lastTick = item._t0;
+    item._lastBytes = 0;
+    item.statusEl.textContent = "传输中";
+    try {
+      await item.start(this);
+      this._finish(item, "done");
+    } catch (e) {
+      this._finish(item, item.status === "canceled" ? "canceled" : "error",
+        item.status === "canceled" ? null : (e && e.message));
+    }
+    this._pump();
+  }
+
+  _finish(item, status, err) {
+    item.status = status;
+    item.row.classList.add(status);
+    item.statusEl.textContent =
+      status === "done" ? "完成" : status === "canceled" ? "已取消" : "失败";
+    if (err) {
+      item.meta.textContent = err;
+      item.row.title = err;
+    }
+    if (status === "done") {
+      item.fill.style.width = "100%";
+      const secs = item._t0 ? (performance.now() - item._t0) / 1000 : 0;
+      item.meta.textContent = fmtSize(item.size) + " · " + secs.toFixed(1) + "s";
+      if (item.direction === "up" && item.tab.sftp && item.tab.sftp.isVisible()) {
+        item.tab.sftp.refreshSoon();
+      }
+    }
+    this.refreshHead();
+    if (status === "done") toast(`${item.direction === "up" ? "上传" : "下载"}完成: ${item.name}`, "ok");
+  }
+
+  updateProgress(item, loaded, total) {
+    item.transferred = loaded;
+    if (total) item.size = total;
+    const now = performance.now();
+    const dt = (now - item._lastTick) / 1000;
+    if (dt > 0.2) {
+      item.speed = (loaded - item._lastBytes) / dt;
+      item._lastTick = now;
+      item._lastBytes = loaded;
+    }
+    const pct = item.size ? Math.min(100, Math.round((loaded / item.size) * 100)) : 0;
+    item.fill.style.width = pct + "%";
+    item.statusEl.textContent = pct + "%";
+    item.meta.textContent =
+      fmtSize(loaded) + (item.size ? " / " + fmtSize(item.size) : "") +
+      (item.speed > 1 ? " · " + fmtSize(item.speed) + "/s" : "");
+  }
+
+  clearDone() {
+    this.items = this.items.filter((i) => {
+      if (i.status === "done" || i.status === "error" || i.status === "canceled") {
+        i.row.remove();
+        return false;
+      }
+      return true;
+    });
+    if (!this.items.length) this._empty();
+  }
+
+  /* ---- upload ---- */
+  upload(tab, file, dirPromise) {
+    const item = {
+      tab, name: file.name, size: file.size, direction: "up",
+      _dirPromise: dirPromise,
+      cancel() {
+        this.status = "canceled";
+        if (this._xhr) { try { this._xhr.abort(); } catch (_) { } }
+      },
+      async start(mgr) {
+        const dir = await this._dirPromise;
+        this.path = dir.replace(/\/$/, "") + "/" + this.name;
+        this.row.children[1].title = this.path;
+        const url = `/api/tabs/${this.tab.id}/sftp/upload` +
+          `?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(this.name)}`;
+        await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          this._xhr = xhr;
+          xhr.open("POST", url);
+          xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) mgr.updateProgress(this, e.loaded, e.total);
+          };
+          xhr.onload = () => {
+            if (xhr.status === 200) return resolve();
+            let msg = "HTTP " + xhr.status;
+            try { msg = JSON.parse(xhr.responseText).error || msg; } catch (_) { }
+            reject(new Error(msg));
+          };
+          xhr.onerror = () => reject(new Error("网络错误"));
+          xhr.onabort = () => reject(new Error("已取消"));
+          xhr.send(file);
+        });
+      },
+    };
+    this.add(item);
+  }
+
+  /* ---- download ---- */
+  download(tab, name, remotePath, handle) {
+    const item = {
+      tab, name, size: 0, direction: "down", path: remotePath,
+      cancel() {
+        this.status = "canceled";
+        if (this._ctrl) { try { this._ctrl.abort(); } catch (_) { } }
+        if (this._writable) { try { this._writable.abort(); } catch (_) { } }
+      },
+      async start(mgr) {
+        const ctrl = new AbortController();
+        this._ctrl = ctrl;
+        const url = `/api/tabs/${this.tab.id}/sftp/download?path=${encodeURIComponent(this.path)}`;
+        const res = await fetch(url, { signal: ctrl.signal });
+        if (!res.ok) {
+          let msg = "HTTP " + res.status;
+          try { msg = (await res.json()).error || msg; } catch (_) { }
+          throw new Error(msg);
+        }
+        const total = +(res.headers.get("Content-Length") || 0);
+        const reader = res.body.getReader();
+        let recv = 0;
+        if (handle) {
+          /* stream straight to disk */
+          const writable = await handle.createWritable();
+          this._writable = writable;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            await writable.write(value);
+            recv += value.length;
+            mgr.updateProgress(this, recv, total);
+          }
+          await writable.close();
+        } else {
+          /* fallback: buffer in memory, then trigger save */
+          const chunks = [];
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            recv += value.length;
+            mgr.updateProgress(this, recv, total);
+          }
+          const blob = new Blob(chunks);
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = this.name;
+          document.body.append(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+        }
+      },
+    };
+    this.add(item);
+  }
+})();
+
+/* ============================ TermTab ============================ */
+class TermTab {
+  constructor(params, info) {
+    this.params = params;
+    this.id = info.id;
+    this.kind = info.kind;
+    this.title = info.title;
+    this.status = info.status || "connecting";
+    this.deadByServer = false;
+    this.userClosed = false;
+    this.zmodemActive = false;
+    this.cols = 80; this.rows = 24;
+    this._lastResize = "";
+  }
+
+  mount() {
+    /* ---- DOM ---- */
+    this.pane = el("div", "pane");
+    const wrap = el("div", "term-wrap");
+    const termHost = el("div", "term");
+    wrap.append(termHost);
+    this.overlay = el("div", "pane-overlay");
+    this.overlay.style.display = "none";
+    wrap.append(this.overlay);
+
+    if (this.kind === "ssh") {
+      this.sftp = new SftpPanel(this);
+      $("#side-files-host").append(this.sftp.el); /* sidebar 目录 tab */
+    }
+    this.pane.append(wrap);
+    $("#panes").append(this.pane);
+
+    /* ---- xterm ---- */
+    this.term = new Terminal({
+      fontSize: settings.fontSize,
+      fontFamily: settings.fontFamily,
+      scrollback: settings.scrollback,
+      theme: XTERM_THEMES[settings.theme] || XTERM_THEMES.dark,
+      cursorBlink: true,
+      convertEol: false,
+    });
+    this.term.open(termHost);
+    this.fitAddon = new FitAddon.FitAddon();
+    this.term.loadAddon(this.fitAddon);
+    this.term.loadAddon(new WebLinksAddon.WebLinksAddon());
+    this.searchAddon = new SearchAddon.SearchAddon();
+    this.term.loadAddon(this.searchAddon);
+    try {
+      this.term.loadAddon(new WebglAddon.WebglAddon());
+    } catch (_) { /* canvas fallback */ }
+
+    this.term.onData((s) => {
+      if (this.zmodemActive || !this._wsOpen()) return;
+      this.ws.send(enc.encode(s));
+    });
+    this.term.onResize(({ cols, rows }) => {
+      this.cols = cols; this.rows = rows;
+      const key = cols + "x" + rows;
+      if (key !== this._lastResize && this._wsOpen()) {
+        this._lastResize = key;
+        this.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      }
+      updateStatusbar();
+    });
+    this.term.attachCustomKeyEventHandler((ev) => {
+      if (ev.type !== "keydown") return true;
+      const ctrl = ev.ctrlKey && !ev.metaKey;
+      if (ctrl && ev.shiftKey && (ev.key === "C" || ev.key === "c")) { this.copySelection(); return false; }
+      if (ctrl && ev.shiftKey && (ev.key === "V" || ev.key === "v")) { this.paste(); return false; }
+      if (ctrl && ev.shiftKey && (ev.key === "F" || ev.key === "f")) { toggleSearch(true); return false; }
+      if (ctrl && !ev.shiftKey && (ev.key === "w" || ev.key === "W")) { this.close(); return false; }
+      if (ctrl && (ev.key === "=" || ev.key === "+")) { bumpFont(1); return false; }
+      if (ctrl && ev.key === "-") { bumpFont(-1); return false; }
+      if (ctrl && ev.key === "0") { resetFont(); return false; }
+      return true;
+    });
+
+    /* ---- zmodem sentry (scans all output) ---- */
+    this.sentry = new Zmodem.Sentry({
+      to_terminal: (octets) => {
+        this.term.write(new Uint8Array(octets));
+        if (this.kind === "ssh") this.sftpFollowSoon();
+      },
+      sender: (octets) => {
+        if (this._wsOpen()) this.ws.send(new Uint8Array(octets));
+      },
+      on_detect: (detection) => this.onZmodem(detection),
+      on_retract: () => { this.zmodemActive = false; },
+    });
+
+    /* ---- OSC 7 (shell reports cwd): file://host/path ---- */
+    try {
+      this.term.parser.registerOscHandler(7, (data) => {
+        try {
+          let p = "";
+          const d = String(data || "").trim();
+          if (d.startsWith("file:")) p = decodeURIComponent(new URL(d).pathname);
+          else if (d.startsWith("/")) p = d;
+          if (p && this.sftp) this.sftp.checkFollow(p);
+        } catch (_) { }
+        return false;
+      });
+    } catch (_) { }
+
+    /* ---- events ---- */
+    wrap.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const hasSel = !!this.term.getSelection();
+      showCtx(e.clientX, e.clientY, [
+        { label: "复制", action: () => this.copySelection(), },
+        { label: "粘贴", action: () => this.paste() },
+        "-",
+        { label: "全选", action: () => this.term.selectAll() },
+        { label: "清屏", action: () => this.term.clear() },
+        { label: "搜索…", action: () => toggleSearch(true) },
+      ]);
+    });
+
+    /* ---- drag & drop upload onto the terminal ---- */
+    wrap.addEventListener("dragover", (e) => {
+      if (this.kind === "ssh" && Array.from(e.dataTransfer.types || []).includes("Files")) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        wrap.style.outline = "2px dashed var(--accent)";
+        wrap.style.outlineOffset = "-2px";
+      }
+    });
+    wrap.addEventListener("dragleave", () => {
+      wrap.style.outline = ""; wrap.style.outlineOffset = "";
+    });
+    wrap.addEventListener("drop", async (e) => {
+      wrap.style.outline = ""; wrap.style.outlineOffset = "";
+      if (this.kind !== "ssh") return;
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer.files || []);
+      if (!files.length || !this.sftp) return;
+      try {
+        let pre = this.sftp.cwd || "";
+        if (!pre) {
+          pre = await this.sftp.fetchHome() || "";
+          if (!pre) { try { await this.sftp.load(".", false); pre = this.sftp.cwd; } catch (_) { } }
+        }
+        const dir = await promptModal(
+          `上传 ${files.length} 个文件`, "上传到远端目录", pre || "");
+        if (!dir || !dir.trim()) return;
+        const target = dir.trim();
+        for (const f of files) transfers.upload(this, f, target);
+        this.sftp.show();
+        setSideTab("files");
+        this.sftp.load(target, false);
+        this.fit();
+      } catch (err) {
+        toast("上传失败: " + err.message, "error");
+      }
+    });
+
+    this._ro = new ResizeObserver(debounce(() => {
+      if (this.pane.classList.contains("active")) this.fit();
+    }, 80));
+    this._ro.observe(wrap);
+
+    /* ---- tab chip ---- */
+    this.chip = el("div", "tab-chip");
+    this.chip.title = this.title;
+    this.chip.append(el("span", "t-ico", this.kindIcon()));
+    this.chip.append(el("span", "t-title", this.title));
+    const x = el("span", "t-close", "×");
+    x.addEventListener("click", (e) => { e.stopPropagation(); this.close(); });
+    this.chip.append(x);
+    this.chip.addEventListener("click", () => this.activate());
+    this.chip.addEventListener("mousedown", (e) => { if (e.button === 1) { e.preventDefault(); this.close(); } });
+    $("#tabs").append(this.chip);
+
+    this.connectWs();
+    this.fit();
+  }
+
+  kindIcon() {
+    return this.kind === "ssh" ? "🖥" : this.kind === "serial" ? "🔌" : "▤";
+  }
+  _wsOpen() { return this.ws && this.ws.readyState === 1; }
+
+  /* debounce: check the terminal prompt for a cwd change (follow mode) */
+  sftpFollowSoon() {
+    if (this._ffTimer) return;
+    this._ffTimer = setTimeout(() => {
+      this._ffTimer = null;
+      if (this.sftp) this.sftp.checkFollow();
+    }, 500);
+  }
+
+  connectWs() {
+    this.ws = new WebSocket(`ws://${location.host}/ws/tab/${this.id}`);
+    this.ws.binaryType = "arraybuffer";
+    this.ws.onopen = () => {
+      this.status = "connected";
+      this._lastResize = "";
+      this.term.write(""); // noop refresh
+      this.ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows }));
+      this.fit();
+      if (this.kind === "ssh") monitor.refresh();
+      updateStatusbar();
+    };
+    this.ws.onmessage = (ev) => {
+      if (typeof ev.data === "string") {
+        let ctl = null;
+        try { ctl = JSON.parse(ev.data); } catch (_) { return; }
+        if (ctl && ctl.type === "closed") this.onClosed(ctl.error);
+        return;
+      }
+      try { this.sentry.consume(new Uint8Array(ev.data)); } catch (_) { }
+    };
+    this.ws.onclose = () => {
+      if (this.userClosed) return;
+      if (this.deadByServer) return; // onClosed already shown
+      this.status = "detached";
+      this.showOverlay("连接已断开", "窗口与服务的连接中断（会话可能仍在运行）", [
+        { label: "重新附加", primary: true, action: () => { this.hideOverlay(); this.connectWs(); } },
+        { label: "新建会话", action: () => this.reconnect() },
+        { label: "关闭标签", action: () => this.close() },
+      ]);
+      updateStatusbar();
+    };
+  }
+
+  onClosed(error) {
+    this.deadByServer = true;
+    this.status = "closed";
+    const title = this.kind === "local" ? "进程已退出" : "会话已结束";
+    this.showOverlay(title, error || "", [
+      { label: "重新连接", primary: true, action: () => { this.hideOverlay(); this.reconnect(); } },
+      { label: "关闭标签", action: () => this.close() },
+    ]);
+    updateStatusbar();
+  }
+
+  async reconnect() {
+    try { await api("DELETE", `/api/tabs/${this.id}`); } catch (_) { }
+    try {
+      const info = await api("POST", "/api/connect", Object.assign({ cols: this.cols, rows: this.rows }, this.params));
+      this.id = info.id;
+      this.title = info.title;
+      this.status = info.status;
+      this.deadByServer = false;
+      $(".t-title", this.chip).textContent = this.title;
+      this.chip.title = this.title;
+      if (this.sftp) this.sftp.cwd = "";
+      this.connectWs();
+    } catch (e) {
+      toast("重连失败: " + e.message, "error");
+      this.onClosed(e.message);
+    }
+  }
+
+  showOverlay(title, err, buttons) {
+    this.overlay.innerHTML = "";
+    this.overlay.append(el("div", "ov-title", title));
+    if (err) this.overlay.append(el("div", "ov-err", err));
+    const row = el("div", "ov-btns");
+    row.style.display = "flex"; row.style.gap = "10px";
+    for (const b of buttons) {
+      const btn = el("button", "btn" + (b.primary ? " primary" : ""), b.label);
+      btn.addEventListener("click", b.action);
+      row.append(btn);
+    }
+    this.overlay.append(row);
+    this.overlay.style.display = "flex";
+  }
+  hideOverlay() { this.overlay.style.display = "none"; }
+
+  fit() {
+    try { this.fitAddon.fit(); } catch (_) { }
+  }
+  activate() {
+    $$(".pane").forEach((p) => p.classList.remove("active"));
+    $$(".tab-chip").forEach((c) => c.classList.remove("active"));
+    this.pane.classList.add("active");
+    this.chip.classList.add("active");
+    app.activeId = this.id;
+    requestAnimationFrame(() => { this.fit(); this.term.focus(); });
+    $("#btn-sftp").style.display = this.kind === "ssh" ? "" : "none";
+    refreshSideFiles();
+    monitor.refresh();
+    updateStatusbar();
+  }
+  copySelection() {
+    const sel = this.term.getSelection();
+    if (sel) navigator.clipboard.writeText(sel).catch(() => { });
+  }
+  paste() {
+    navigator.clipboard.readText().then((t) => {
+      if (t && this._wsOpen()) this.ws.send(enc.encode(t));
+    }).catch(() => toast("无法读取剪贴板（需授权）", "error"));
+  }
+  close() {
+    if (this.userClosed) return;
+    this.userClosed = true;
+    api("DELETE", `/api/tabs/${this.id}`).catch(() => { });
+    try { this.ws && this.ws.close(); } catch (_) { }
+    try { this._ro.disconnect(); } catch (_) { }
+    try { this.term.dispose(); } catch (_) { }
+    this.pane.remove();
+    if (this.sftp) { this.sftp.dispose(); this.sftp.el.remove(); }
+    this.chip.remove();
+    app.tabs.delete(this.id);
+    if (app.activeId === this.id) {
+      const rest = Array.from(app.tabs.values());
+      if (rest.length) rest[rest.length - 1].activate();
+      else { app.activeId = null; updateStatusbar(); }
+    }
+    refreshSideFiles();
+    monitor.refresh();
+  }
+
+  onZmodem(detection) {
+    let zsession = null;
+    try { zsession = detection.confirm(); } catch (e) { toast("zmodem: " + e, "error"); return; }
+    this.zmodemActive = true;
+    if (zsession.type === "send") {
+      /* remote is sending (sz on server) — receive & save */
+      zsession.on("offer", (xfer) => {
+        const name = xfer.get_details().name;
+        xfer.accept().then(() => {
+          try {
+            Zmodem.Browser.save_to_disk(xfer.get_payloads(), name);
+            toast("已接收: " + name, "ok");
+          } catch (e) { toast("保存失败: " + e, "error"); }
+        }).catch((e) => {
+          toast("接收失败: " + e, "error");
+          try { xfer.skip(); } catch (_) { }
+        });
+      });
+      zsession.on("session_end", () => { this.zmodemActive = false; });
+      zsession.start();
+      toast("检测到 sz 传输，接收中…");
+    } else {
+      /* remote ran rz — pick files to send */
+      const input = document.createElement("input");
+      input.type = "file"; input.multiple = true;
+      input.onchange = () => {
+        const files = Array.from(input.files || []);
+        if (!files.length) { try { zsession.abort(); } catch (_) { } this.zmodemActive = false; return; }
+        Zmodem.Browser.send_files(zsession, files)
+          .then(() => toast("已发送 " + files.length + " 个文件", "ok"))
+          .catch((e) => toast("发送失败: " + e, "error"));
+      };
+      input.click();
+    }
+  }
+}
+
+/* ============================ server monitor bar ============================ */
+const monitor = new (class Monitor {
+  constructor() {
+    this.el = $("#monitor");
+    this.enabled = localStorage.getItem("windlite.monitor") !== "0";
+    this.netPeak = 1;      /* auto scale for the network bar */
+    this.timer = null;
+    if (this.enabled) this.el.classList.remove("hidden");
+    $("#btn-monitor").addEventListener("click", () => this.setEnabled(!this.enabled));
+    $("#mon-close").addEventListener("click", () => this.setEnabled(false));
+  }
+  setEnabled(v) {
+    this.enabled = v;
+    localStorage.setItem("windlite.monitor", v ? "1" : "0");
+    this.el.classList.toggle("hidden", !v);
+    if (v) this.start();
+    else this.stop();
+  }
+  start() {
+    this.stop();
+    this.tick();
+    this.timer = setInterval(() => this.tick(), 3000);
+  }
+  stop() { if (this.timer) { clearInterval(this.timer); this.timer = null; } }
+  /* called on tab switch / connect / close */
+  refresh() {
+    const t = activeTab();
+    const ok = this.enabled && t && t.kind === "ssh" && t.status === "connected";
+    if (ok) { this.el.classList.remove("hidden"); this.start(); }
+    else { this.el.classList.add("hidden"); this.stop(); }
+  }
+  async tick() {
+    const t = activeTab();
+    if (!t || t.kind !== "ssh") return;
+    let d;
+    try { d = await api("GET", `/api/tabs/${t.id}/monitor`); }
+    catch (_) { return; }
+    this.render(d);
+  }
+  render(d) {
+    $("#mon-sub").textContent =
+      (d.host ? d.host + " · " : "") + (d.os || "") + " · " + (d.cores || "?") + " 核";
+    const cells = [];
+    /* CPU: fixed 0-100 bar */
+    const cpu = (d.cpu_pct === null || d.cpu_pct === undefined) ? null : d.cpu_pct;
+    cells.push(this.cell("CPU", cpu, cpu === null ? "采样中…" : cpu + "%"));
+    /* network: bar auto-scaled to the recent peak */
+    const rx = d.net.rx, tx = d.net.tx;
+    this.netPeak = Math.max(rx, tx, this.netPeak * 0.97, 1);
+    const netPct = Math.round(100 * Math.max(rx, tx) / this.netPeak);
+    cells.push(this.cell("网络", netPct,
+      "↓" + fmtRate(rx) + "  ↑" + fmtRate(tx), "accent2"));
+    cells.push(this.cell("内存", d.mem_pct,
+      `${d.mem_pct}% · ${fmtSize(d.mem_used)} / ${fmtSize(d.mem_total)}`));
+    if (d.swap_total > 0) {
+      const sp = Math.round(100 * d.swap_used / d.swap_total);
+      cells.push(this.cell("Swap", sp,
+        `${sp}% · ${fmtSize(d.swap_used)} / ${fmtSize(d.swap_total)}`));
+    }
+    if (d.disk) cells.push(this.cell("磁盘 /", d.disk.pct,
+      `${d.disk.pct}% · ${fmtSize(d.disk.used)} / ${fmtSize(d.disk.total)}`));
+    if (d.load) cells.push(this.cell("负载 (1/5/15)", null,
+      d.load.map((x) => x.toFixed(2)).join("  ")));
+    cells.push(this.cell("运行时间", null, fmtUptime(d.uptime)));
+    const st = $("#mon-cells");
+    st.innerHTML = "";
+    for (const c of cells) st.append(c);
+  }
+  cell(name, pct, val, cls) {
+    const c = el("div", "mon-cell");
+    c.append(el("div", "mc-name", name));
+    if (pct !== null && pct !== undefined) {
+      const bar = el("div", "mc-bar");
+      const fill = el("div", "mc-fill" + (cls ? " " + cls : ""));
+      fill.style.width = Math.min(100, pct) + "%";
+      if (pct >= 90) fill.classList.add("crit");
+      else if (pct >= 75) fill.classList.add("warn");
+      bar.append(fill);
+      c.append(bar);
+    }
+    c.append(el("div", "mc-val", val));
+    return c;
+  }
+})();
+
+/* ============================ AI assistant panel ============================ */
+const aiPanel = new (class AIPanel {
+  constructor() {
+    this.el = $("#ai-panel");
+    this.msgs = $("#ai-msgs");
+    this.input = $("#ai-text");
+    this.sendBtn = $("#ai-send");
+    this.busy = false;
+    this.ws = null;
+    this._thinking = null;
+    this._cmdMap = {};
+    this._empty();
+
+    $("#btn-ai").addEventListener("click", () => this.isVisible() ? this.hide() : this.show());
+    $("#ai-close").addEventListener("click", () => this.hide());
+    $("#ai-clear").addEventListener("click", () => { this._send({ action: "clear" }); this._empty(); });
+    $("#ai-stop").addEventListener("click", () => this._send({ action: "stop" }));
+    this.sendBtn.addEventListener("click", () => this.send());
+    this.input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.send(); }
+    });
+  }
+  isVisible() { return !this.el.classList.contains("hidden"); }
+  show() {
+    this.el.classList.remove("hidden");
+    this.connect();
+    setTimeout(() => this.input.focus(), 60);
+  }
+  hide() {
+    this.el.classList.add("hidden");
+    if (this.ws) { try { this.ws.close(); } catch (_) { } this.ws = null; }
+  }
+  _empty() {
+    this.msgs.innerHTML = "";
+    const d = el("div", "ai-empty");
+    d.innerHTML = "描述任务，AI 会在当前会话中执行命令并汇报结果<br>例如：查看磁盘占用，找出最大的 3 个目录<br><br>使用前请在 ⚙ 设置 → AI 助手 中完成配置<br>（支持 OpenAI 兼容 API 或本地 opencode）";
+    this.msgs.append(d);
+  }
+  connect() {
+    if (this.ws && this.ws.readyState <= 1) return;
+    this.ws = new WebSocket(`ws://${location.host}/ws/ai`);
+    this.ws.onmessage = (ev) => {
+      try { this.onMessage(JSON.parse(ev.data)); } catch (_) { }
+    };
+    this.ws.onclose = () => { this.ws = null; };
+    this.ws.onerror = () => { try { this.ws && this.ws.close(); } catch (_) { } };
+  }
+  _send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
+
+  termContext() {
+    const t = activeTab();
+    if (!t || !t.term) return { tab_id: null, ctx: "" };
+    const buf = t.term.buffer.active;
+    const lines = [];
+    for (let i = Math.max(0, buf.length - 120); i < buf.length; i++) {
+      const line = buf.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    return { tab_id: t.id, ctx: lines.join("\n").trim().slice(-6000) };
+  }
+
+  send() {
+    const text = this.input.value.trim();
+    if (!text || this.busy) return;
+    this.connect();
+    const doSend = () => {
+      const { tab_id, ctx } = this.termContext();
+      this._send({ action: "chat", text, tab_id, term_context: ctx });
+      this.input.value = "";
+      this.busy = true;
+      this.sendBtn.disabled = true;
+      this.addMsg("user", text);
+      this.showThinking();
+    };
+    if (this.ws && this.ws.readyState === 1) doSend();
+    else this.ws.onopen = () => doSend();
+  }
+
+  showThinking() {
+    this._removeThinking();
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    this._thinking = el("div", "ai-thinking", "AI 思考中");
+    this.msgs.append(this._thinking);
+    this.scroll();
+  }
+  _removeThinking() { if (this._thinking) { this._thinking.remove(); this._thinking = null; } }
+  scroll() { this.msgs.scrollTop = this.msgs.scrollHeight; }
+
+  mdLite(text) {
+    const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    let h = esc(text || "");
+    h = h.replace(/```([\s\S]*?)```/g, (_, code) => `<pre>${code.replace(/^[a-zA-Z0-9_-]*\n/, "")}</pre>`);
+    h = h.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    return h;
+  }
+
+  addMsg(role, text) {
+    this._removeThinking();
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    const m = el("div", "ai-msg " + role);
+    m.innerHTML = this.mdLite(text);
+    this.msgs.append(m);
+    this.scroll();
+    return m;
+  }
+
+  addCmd(id, command) {
+    this._removeThinking();
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    const box = el("div", "ai-cmd");
+    const head = el("div", "ai-cmd-head");
+    head.append(el("span", "", "⚙ 执行命令"));
+    const st = el("span", "ai-cmd-status", "运行中…");
+    head.append(st);
+    const pre = el("pre", "", command);
+    box.append(head, pre);
+    head.addEventListener("click", () => {
+      pre.style.display = pre.style.display === "none" ? "" : "none";
+    });
+    this.msgs.append(box);
+    this.scroll();
+    this._cmdMap[id] = { box, st, pre };
+    return this._cmdMap[id];
+  }
+
+  onMessage(m) {
+    switch (m.type) {
+      case "thinking": this.showThinking(); break;
+      case "answer":
+        this._removeThinking();
+        this.addMsg("assistant", m.text);
+        break;
+      case "cmd":
+        this.addCmd(m.id, m.command);
+        break;
+      case "cmd_skip": {
+        const c = this.addCmd(m.id, m.command);
+        c.st.textContent = "已跳过（用户拒绝）";
+        c.box.style.opacity = ".6";
+        break;
+      }
+      case "cmd_output": {
+        const c = this._cmdMap[m.id];
+        if (c) {
+          c.st.textContent = m.code === 0 ? "✓ 退出码 0" : "✗ 退出码 " + m.code;
+          if (m.code !== 0) c.st.style.color = "var(--danger)";
+          if (m.output) c.pre.textContent += "\n──── 输出 ────\n" + m.output;
+          this.scroll();
+        }
+        break;
+      }
+      case "confirm": this.showConfirm(m.id, m.command); break;
+      case "error": this.addMsg("error", m.error); break;
+      case "done":
+        this._removeThinking();
+        this.busy = false;
+        this.sendBtn.disabled = false;
+        $$(".ai-confirm", this.msgs).forEach((b) => {
+          if (b.dataset.pending === "1") b.remove();
+        });
+        break;
+      case "cleared": break;
+    }
+  }
+
+  showConfirm(id, command) {
+    this._removeThinking();
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    const box = el("div", "ai-confirm");
+    box.dataset.pending = "1";
+    box.append(el("div", "", "AI 请求执行以下命令："));
+    box.append(el("div", "cf-cmd", command));
+    const btns = el("div", "cf-btns");
+    const ok = el("button", "btn primary small", "执行");
+    const no = el("button", "btn small", "跳过");
+    const stop = el("button", "btn danger small", "终止");
+    const done = (allow, isStop) => {
+      box.dataset.pending = "";
+      btns.remove();
+      const tag = el("div", "", isStop ? "已终止" : allow ? "✓ 已执行" : "已跳过");
+      tag.style.color = "var(--fg-dim)";
+      tag.style.fontSize = "11px";
+      tag.style.marginTop = "6px";
+      box.append(tag);
+      this._send({ action: isStop ? "stop" : "confirm", id, allow });
+    };
+    ok.addEventListener("click", () => done(true));
+    no.addEventListener("click", () => done(false));
+    stop.addEventListener("click", () => done(false, true));
+    btns.append(ok, no, stop);
+    box.append(btns);
+    this.msgs.append(box);
+    this.scroll();
+  }
+})();
+
+/* ============================ tab creation ============================ */
+async function openSsh(params) {
+  const info = await api("POST", "/api/connect", params);
+  const t = new TermTab(params, info);
+  app.tabs.set(t.id, t);
+  t.mount();
+  t.activate();
+  /* MobaXterm-like: after connecting, switch the sidebar to the
+     remote-directory browser (auto-follows the terminal cwd) */
+  if ($("#sidebar").classList.contains("collapsed")) setSidebarCollapsed(false);
+  setSideTab("files");
+  return t;
+}
+async function openLocal(shellId) {
+  const params = { kind: "local", shell: shellId };
+  const info = await api("POST", "/api/connect", params);
+  const t = new TermTab(params, info);
+  app.tabs.set(t.id, t);
+  t.mount();
+  t.activate();
+  return t;
+}
+async function openSerial(params) {
+  const info = await api("POST", "/api/connect", params);
+  const t = new TermTab(params, info);
+  app.tabs.set(t.id, t);
+  t.mount();
+  t.activate();
+  return t;
+}
+
+/* ============================ SFTP panel ============================ */
+class SftpPanel {
+  constructor(tab) {
+    this.tab = tab;
+    this.cwd = "";
+    this.selName = null;
+    this.follow = true;      /* auto-follow the terminal cwd */
+    this.home = null;
+    this._lastChecked = null;
+    this.el = el("div", "sftp hidden");
+    this.el.innerHTML = `
+      <div class="sftp-head">
+        <button class="icon-btn sf-follow" title="跟随终端目录">📍</button>
+        <button class="icon-btn sf-zap" title="启用精确目录跟踪（在当前 shell 注册 OSC 7 上报）">⚡</button>
+        <button class="icon-btn sf-up" title="上级目录">↑</button>
+        <input class="sftp-path" spellcheck="false" title="输入路径后回车">
+        <button class="icon-btn sf-refresh" title="刷新">⟳</button>
+        <button class="icon-btn sf-mkdir" title="新建文件夹">＋</button>
+        <button class="icon-btn sf-upload" title="上传文件">⬆</button>
+      </div>
+      <div class="sftp-list">
+        <table><thead><tr><th>名称</th><th>大小</th><th>权限</th><th>修改时间</th></tr></thead>
+        <tbody></tbody></table>
+      </div>
+      <div class="sftp-status">未连接</div>
+      <input type="file" class="sf-files" multiple style="display:none">`;
+    this.tbody = $("tbody", this.el);
+    this.pathInput = $(".sftp-path", this.el);
+    this.statusEl = $(".sftp-status", this.el);
+
+    $(".sf-follow", this.el).addEventListener("click", () => {
+      this.setFollow(!this.follow);
+      if (this.follow) this.checkFollow();
+    });
+    $(".sf-zap", this.el).addEventListener("click", () => this.enableOsc7());
+    $(".sf-up", this.el).addEventListener("click", () => this.goUp());
+    $(".sf-refresh", this.el).addEventListener("click", () => this.load(this.cwd || "."));
+    $(".sf-mkdir", this.el).addEventListener("click", () => this.mkdir());
+    $(".sf-upload", this.el).addEventListener("click", () => this.pickUpload());
+    this.pathInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && this.pathInput.value.trim()) this.load(this.pathInput.value.trim());
+    });
+    this.setFollow(true, true);
+
+    /* real-time tracking by default: probe the shell's real cwd via the
+       backend every 2s (invisible side channel, no prompt, no injection) */
+    this._pollTimer = setInterval(() => this.pollCwd(), 2000);
+
+    /* drag & drop upload */
+    this.el.addEventListener("dragover", (e) => { e.preventDefault(); this.el.classList.add("drag-over"); });
+    this.el.addEventListener("dragleave", () => this.el.classList.remove("drag-over"));
+    this.el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      this.el.classList.remove("drag-over");
+      const files = Array.from(e.dataTransfer.files || []);
+      if (files.length) this.uploadFiles(files);
+    });
+
+    $(".sf-files", this.el).addEventListener("change", (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length) this.uploadFiles(files);
+      e.target.value = "";
+    });
+  }
+
+  show() {
+    this.el.classList.remove("hidden");
+    if (!this.cwd) this.load(".", false);
+    this.pollCwd();
+  }
+  hide() { this.el.classList.add("hidden"); }
+  isVisible() { return !this.el.classList.contains("hidden"); }
+
+  setStatus(s) { this.statusEl.textContent = s; }
+
+  /* ---------- follow terminal cwd ---------- */
+
+  setFollow(v, silent) {
+    this.follow = v;
+    const btn = $(".sf-follow", this.el);
+    btn.classList.toggle("on", v);
+    btn.title = v ? "跟随终端目录：已开启（在面板中手动浏览会暂时关闭）"
+                  : "跟随终端目录：已关闭，点击开启";
+    if (!silent) toast(v ? "📍 已开启跟随终端目录" : "📍 已暂停跟随终端目录");
+  }
+
+  async fetchHome() {
+    if (this.home) return this.home;
+    if (this._homePromise) return this._homePromise;
+    this._homePromise = api("GET", `/api/tabs/${this.tab.id}/sftp/stat?path=.`)
+      .then((r) => { this.home = r.path; return r.path; })
+      .catch(() => null);
+    return this._homePromise;
+  }
+
+  /* parse the prompt line for a cwd (MobaXterm-style heuristic) */
+  parsePromptCwd() {
+    const b = this.tab.term.buffer.active;
+    for (let i = b.length - 1; i >= Math.max(0, b.length - 4); i--) {
+      const line = b.getLine(i);
+      if (!line) continue;
+      const t = line.translateToString(true).trim();
+      if (!t) continue;
+      /* classic: user@host:~/dir$  |  /var/log #  |  ~/dir ❯ */
+      let m = t.match(/^(?:[\w.-]+@[\w.-]+:)?((?:~|\/)[^\s]*)\s*[#>$❯❮➜][!?\)]?\s*$/);
+      if (m) return m[1];
+      /* starship: user@host in ~/dir on git:(main) ❯ */
+      m = t.match(/(?:^|\s)in\s+((?:~|\/)[^\s]+)/);
+      if (m) return m[1];
+      return null;
+    }
+    return null;
+  }
+
+  /* inject an OSC 7 reporter into the live shell: exact cwd on every prompt */
+  async enableOsc7() {
+    if (!this.tab._wsOpen()) { toast("会话未连接", "error"); return; }
+    const ok = await confirmModal(
+      "启用精确目录跟踪？<br>" +
+      "将向当前 SSH 会话发送一行命令，在 shell 里注册目录上报钩子" +
+      "（仅本次 shell 会话有效，不修改服务器任何文件，bash/zsh 均支持）。");
+    if (!ok) return;
+    const cmd =
+      "__wlite_cwd(){ printf '\\033]7;file://%s%s\\033\\\\' \"$HOSTNAME\" \"$PWD\"; }; " +
+      'if [ -n "${ZSH_VERSION:-}" ]; then precmd_functions+=(__wlite_cwd); ' +
+      'else PROMPT_COMMAND="__wlite_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"; fi; __wlite_cwd\n';
+    try {
+      this.tab.ws.send(enc.encode(cmd));
+    } catch (e) {
+      toast("发送失败: " + e.message, "error");
+      return;
+    }
+    this.setFollow(true);
+    const btn = $(".sf-zap", this.el);
+    btn.classList.add("on");
+    btn.title = "精确目录跟踪：已启用（当前 shell 会话内有效）";
+    toast("⚡ 精确目录跟踪已启用，cd 时左侧面板将实时跟随");
+  }
+
+  async checkFollow(oscPath) {
+    if (!this.follow || this.tab.zmodemActive) return;
+    let cand = oscPath || this.parsePromptCwd();
+    if (!cand) return;
+    if (cand.startsWith("~")) {
+      const home = await this.fetchHome();
+      if (!home) return;
+      cand = home.replace(/\/+$/, "") + cand.slice(1);
+    }
+    if (!cand.startsWith("/") || cand === this._lastChecked) return;
+    this._lastChecked = cand;
+    let st;
+    try {
+      st = await api("GET", `/api/tabs/${this.tab.id}/sftp/stat?path=${encodeURIComponent(cand)}`);
+    } catch (_) { return; }
+    if (st.is_dir && st.path && st.path !== this.cwd) {
+      this.load(st.path, false);
+      this.setStatus("📍 " + st.path);
+    }
+  }
+
+  /* active probe: exact cwd straight from the remote shell's /proc entry */
+  async pollCwd() {
+    if (!this.follow || this.tab.zmodemActive) return;
+    let r;
+    try {
+      r = await api("GET", `/api/tabs/${this.tab.id}/sftp/cwd`);
+    } catch (_) { return; }
+    if (r.cwd && r.cwd !== this.cwd) this.load(r.cwd, false);
+  }
+
+  dispose() {
+    if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = null; }
+  }
+
+  /* ---------- navigation ---------- */
+
+  goUp() {
+    if (!this.cwd || this.cwd === "/") return;
+    const parent = this.cwd.replace(/\/+$/, "").replace(/\/[^/]+$/, "") || "/";
+    this.load(parent);
+  }
+
+  async load(path, manual = true) {
+    if (manual) this.setFollow(false, true);
+    this.setStatus("加载中…");
+    try {
+      const r = await api("GET", `/api/tabs/${this.tab.id}/sftp/list?path=${encodeURIComponent(path)}`);
+      this.cwd = r.cwd;
+      this.pathInput.value = r.cwd;
+      this.render(r.entries);
+      this.setStatus(r.cwd);
+      updateStatusbar();
+    } catch (e) {
+      this.setStatus("加载失败: " + e.message);
+      toast("SFTP: " + e.message, "error");
+    }
+  }
+
+  render(entries) {
+    this.tbody.innerHTML = "";
+    for (const ent of entries) {
+      const tr = el("tr", "row");
+      tr.dataset.name = ent.name;
+      tr.dataset.dir = ent.is_dir ? "1" : "";
+      const tdName = el("td");
+      const f = el("span", "f-name");
+      f.append(el("span", "", ent.is_dir ? "📁" : "📄"));
+      f.append(el("span", "f-nm", ent.name));
+      tdName.append(f);
+      tr.append(tdName);
+      tr.append(el("td", "col-size", ent.is_dir ? "-" : fmtSize(ent.size)));
+      tr.append(el("td", "col-perm", ent.mode));
+      tr.append(el("td", "col-mtime", fmtTime(ent.mtime)));
+      tr.addEventListener("click", () => {
+        $$(".row", this.tbody).forEach((r) => r.classList.remove("sel"));
+        tr.classList.add("sel");
+        this.selName = ent.name;
+      });
+      tr.addEventListener("dblclick", () => {
+        if (ent.is_dir) this.load(this.cwd.replace(/\/$/, "") + "/" + ent.name);
+        else this.download(ent.name);
+      });
+      tr.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        if (!tr.classList.contains("sel")) tr.click();
+        showCtx(e.clientX, e.clientY, [
+          { label: "下载", action: () => this.download(ent.name) },
+          { label: "重命名", action: () => this.rename(ent.name) },
+          { label: "删除", danger: true, action: () => this.remove(ent.name, ent.is_dir) },
+        ]);
+      });
+      this.tbody.append(tr);
+    }
+  }
+
+  fullPath(name) { return this.cwd.replace(/\/$/, "") + "/" + name; }
+
+  async download(name) {
+    const path = this.fullPath(name);
+    let handle = null;
+    if (window.showSaveFilePicker) {
+      try {
+        handle = await window.showSaveFilePicker({ suggestedName: name });
+      } catch (e) {
+        if (e && e.name === "AbortError") return; /* user closed the picker */
+        handle = null;
+      }
+    }
+    transfers.download(this.tab, name, path, handle);
+  }
+
+  pickUpload() { $(".sf-files", this.el).click(); }
+
+  refreshSoon() {
+    if (this._refreshTimer) return;
+    this._refreshTimer = setTimeout(() => {
+      this._refreshTimer = null;
+      if (this.cwd) this.load(this.cwd, false);
+    }, 600);
+  }
+
+  async uploadFiles(files) {
+    if (!this.cwd) await this.load(".");
+    const dir = this.cwd;
+    for (const f of files) transfers.upload(this.tab, f, dir);
+    this.setStatus("已加入传输队列: " + files.length + " 个文件");
+  }
+
+  async mkdir() {
+    const name = await promptModal("新建文件夹", "名称", "");
+    if (!name) return;
+    try {
+      await api("POST", `/api/tabs/${this.tab.id}/sftp/mkdir`, { path: this.fullPath(name) });
+      this.load(this.cwd);
+    } catch (e) { toast("SFTP: " + e.message, "error"); }
+  }
+
+  async rename(name) {
+    const nn = await promptModal("重命名", "新名称", name);
+    if (!nn || nn === name) return;
+    try {
+      await api("POST", `/api/tabs/${this.tab.id}/sftp/rename`, { from: this.fullPath(name), to: this.fullPath(nn) });
+      this.load(this.cwd);
+    } catch (e) { toast("SFTP: " + e.message, "error"); }
+  }
+
+  async remove(name, isDir) {
+    if (!(await confirmModal(`删除 ${isDir ? "目录" : "文件"} <b>${name}</b> ？${isDir ? "（递归删除）" : ""}`))) return;
+    try {
+      await api("POST", `/api/tabs/${this.tab.id}/sftp/rm`, { path: this.fullPath(name) });
+      this.load(this.cwd);
+    } catch (e) { toast("SFTP: " + e.message, "error"); }
+  }
+}
+
+/* ============================ sessions sidebar ============================ */
+async function loadSessions() {
+  try {
+    app.sessions = await api("GET", "/api/sessions");
+    renderTree();
+  } catch (e) { toast("加载会话失败: " + e.message, "error"); }
+}
+
+function renderTree() {
+  const tree = $("#session-tree");
+  tree.innerHTML = "";
+  if (!app.sessions.length) {
+    tree.append(el("div", "tree-empty", "暂无会话，点击「新建会话」<br>或使用上方快速连接"));
+    return;
+  }
+  const groups = new Map();
+  for (const s of app.sessions) {
+    const g = s.group || "默认";
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(s);
+  }
+  const closed = new Set(JSON.parse(localStorage.getItem("windlite.closedGroups") || "[]"));
+  for (const [g, items] of groups) {
+    const gd = el("div", "tree-group" + (closed.has(g) ? " closed" : ""));
+    const head = el("div", "tree-group-head");
+    head.append(el("span", "caret", "▾"));
+    head.append(el("span", "", g));
+    head.addEventListener("click", () => {
+      gd.classList.toggle("closed");
+      if (gd.classList.contains("closed")) closed.add(g); else closed.delete(g);
+      localStorage.setItem("windlite.closedGroups", JSON.stringify([...closed]));
+    });
+    gd.append(head);
+    const list = el("div", "tree-items");
+    for (const s of items) {
+      const it = el("div", "tree-item");
+      it.dataset.sid = s.id;
+      it.title = s.kind === "serial" ? `${s.serial_port}@${s.baud}` : `${s.username || "root"}@${s.host}:${s.port || 22}`;
+      it.append(el("span", "", s.kind === "serial" ? "🔌" : "🖥"));
+      const box = el("span", "");
+      box.style.minWidth = "0";
+      box.style.overflow = "hidden";
+      const nm = el("div", "t-name", s.name);
+      box.append(nm);
+      it.append(box);
+      it.addEventListener("dblclick", () => connectSession(s));
+      it.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        showCtx(e.clientX, e.clientY, [
+          { label: "连接", action: () => connectSession(s) },
+          { label: "编辑", action: () => sessionModal(s) },
+          { label: "复制", action: () => sessionModal(null, s) },
+          "-",
+          { label: "删除", danger: true, action: async () => {
+            if (await confirmModal(`删除会话 <b>${s.name}</b> ？`)) {
+              await api("DELETE", "/api/sessions/" + s.id).catch(() => { });
+              loadSessions();
+            }
+          } },
+        ]);
+      });
+      list.append(it);
+    }
+    gd.append(list);
+    tree.append(gd);
+  }
+}
+
+async function connectSession(s) {
+  try {
+    if (s.kind === "serial") {
+      return await openSerial({ kind: "serial", serial_port: s.serial_port, baud: s.baud });
+    }
+    const params = {
+      kind: "ssh", host: s.host, port: s.port || 22, username: s.username || "root",
+      password: s.password || "", key_path: s.key_path || "", passphrase: s.passphrase || "",
+    };
+    if (params.password || params.key_path) return await openSsh(params);
+    /* no stored credentials: try agent/default, else prompt */
+    try {
+      return await openSsh(params);
+    } catch (e) {
+      if (/auth/i.test(String(e.message))) return await sshAuthPrompt(params, s);
+      throw e;
+    }
+  } catch (e) {
+    toast("连接失败: " + e.message, "error", 6000);
+  }
+}
+
+function sshAuthPrompt(params, session) {
+  return new Promise((resolve, reject) => {
+    const { backdrop, modal } = openModal(`
+      <div class="modal-head"><span>连接 ${params.host}</span><button class="m-close">×</button></div>
+      <div class="modal-body">
+        <div class="form-row"><label>密码</label><input type="password" class="pw-input" placeholder="${params.username} 的登录密码"></div>
+        <div class="chk-row"><input type="checkbox" class="pw-save" id="pw-save-cb"><label for="pw-save-cb">保存密码到会话（明文存储于本地）</label></div>
+        <div class="form-hint sa-err" style="color:var(--danger);margin-left:0"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn sa-cancel">取消</button>
+        <button class="btn primary sa-ok">连接</button>
+      </div>`);
+    const pwInput = $(".pw-input", modal);
+    setTimeout(() => pwInput.focus(), 50);
+    $(".sa-cancel", modal).addEventListener("click", () => { backdrop.remove(); resolve(null); });
+    const doConnect = async () => {
+      const pw = pwInput.value;
+      const err = $(".sa-err", modal);
+      err.textContent = "连接中…";
+      try {
+        const p = Object.assign({}, params, { password: pw });
+        const t = await openSsh(p);
+        if ($(".pw-save", modal).checked && session) {
+          session.password = pw;
+          await api("POST", "/api/sessions", session);
+          loadSessions();
+        }
+        backdrop.remove();
+        resolve(t);
+      } catch (e) {
+        err.textContent = e.message;
+      }
+    };
+    $(".sa-ok", modal).addEventListener("click", doConnect);
+    pwInput.addEventListener("keydown", (e) => { if (e.key === "Enter") doConnect(); });
+  });
+}
+
+/* ---------- session add/edit modal ---------- */
+function sessionModal(editing, copyOf) {
+  const s = editing || copyOf || {};
+  const isEdit = !!editing;
+  const { backdrop, modal } = openModal(`
+    <div class="modal-head"><span>${isEdit ? "编辑会话" : copyOf ? "复制会话" : "新建会话"}</span><button class="m-close">×</button></div>
+    <div class="modal-body">
+      <div class="form-row"><label>名称</label><input class="f-name" placeholder="自动生成，可留空"></div>
+      <div class="form-row"><label>分组</label><input class="f-group" placeholder="默认"></div>
+      <div class="form-row"><label>类型</label>
+        <select class="f-kind"><option value="ssh">SSH</option><option value="serial">串口</option></select></div>
+
+      <div class="ssh-fields">
+        <div class="form-row"><label>主机 *</label><input class="f-host" placeholder="IP 或主机名"></div>
+        <div class="form-row"><label>端口</label><input class="f-port" value="22"></div>
+        <div class="form-row"><label>用户名</label><input class="f-user" placeholder="root"></div>
+        <div class="form-row"><label>认证方式</label>
+          <select class="f-auth"><option value="password">密码</option><option value="key">密钥文件</option></select></div>
+        <div class="form-row f-password-row"><label>密码</label><input type="password" class="f-password"></div>
+        <div class="f-key-fields" style="display:none">
+          <div class="form-row"><label>密钥路径</label><input class="f-keypath" placeholder="C:\\Users\\you\\.ssh\\id_rsa"></div>
+          <div class="form-row"><label>密钥口令</label><input type="password" class="f-passphrase"></div>
+        </div>
+      </div>
+
+      <div class="serial-fields" style="display:none">
+        <div class="form-row"><label>串口</label><input class="f-comport" placeholder="COM3"></div>
+        <div class="form-row"><label>波特率</label>
+          <select class="f-baud">
+            ${[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((b) => `<option ${b === 115200 ? "selected" : ""}>${b}</option>`).join("")}
+          </select></div>
+      </div>
+      <div class="form-hint">密码明文保存于 ~/.windterm-lite/sessions.json，请勿在不安全的机器上保存</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ss-cancel">取消</button>
+      <button class="btn ss-save">保存</button>
+      <button class="btn primary ss-saveconn">保存并连接</button>
+    </div>`);
+
+  /* prefill */
+  $(".f-name", modal).value = isEdit || copyOf ? (s.name || "") : "";
+  $(".f-group", modal).value = s.group || "";
+  $(".f-kind", modal).value = s.kind || "ssh";
+  $(".f-host", modal).value = s.host || "";
+  $(".f-port", modal).value = s.port || 22;
+  $(".f-user", modal).value = s.username || "";
+  const auth = s.key_path ? "key" : "password";
+  $(".f-auth", modal).value = auth;
+  $(".f-password", modal).value = s.password || "";
+  $(".f-keypath", modal).value = s.key_path || "";
+  $(".f-passphrase", modal).value = s.passphrase || "";
+  $(".f-comport", modal).value = s.serial_port || "";
+  $(".f-baud", modal).value = s.baud || 115200;
+
+  const syncFields = () => {
+    const kind = $(".f-kind", modal).value;
+    const useKey = $(".f-auth", modal).value === "key";
+    $(".ssh-fields", modal).style.display = kind === "ssh" ? "" : "none";
+    $(".serial-fields", modal).style.display = kind === "serial" ? "" : "none";
+    $(".f-password-row", modal).style.display = useKey ? "none" : "";
+    $(".f-key-fields", modal).style.display = useKey ? "" : "none";
+  };
+  $(".f-kind", modal).addEventListener("change", syncFields);
+  $(".f-auth", modal).addEventListener("change", syncFields);
+  syncFields();
+
+  const collect = () => {
+    const kind = $(".f-kind", modal).value;
+    const obj = {
+      id: isEdit ? s.id : "",
+      name: $(".f-name", modal).value.trim(),
+      group: $(".f-group", modal).value.trim(),
+      kind,
+    };
+    if (kind === "ssh") {
+      obj.host = $(".f-host", modal).value.trim();
+      obj.port = parseInt($(".f-port", modal).value) || 22;
+      obj.username = $(".f-user", modal).value.trim() || "root";
+      if ($(".f-auth", modal).value === "key") {
+        obj.key_path = $(".f-keypath", modal).value.trim();
+        obj.passphrase = $(".f-passphrase", modal).value;
+        obj.password = "";
+      } else {
+        obj.password = $(".f-password", modal).value;
+        obj.key_path = ""; obj.passphrase = "";
+      }
+      if (!obj.host) { toast("主机不能为空", "error"); return null; }
+    } else {
+      obj.serial_port = $(".f-comport", modal).value.trim();
+      obj.baud = parseInt($(".f-baud", modal).value) || 115200;
+      if (!obj.serial_port) { toast("串口不能为空", "error"); return null; }
+    }
+    return obj;
+  };
+
+  $(".ss-cancel", modal).addEventListener("click", () => backdrop.remove());
+  $(".ss-save", modal).addEventListener("click", async () => {
+    const obj = collect();
+    if (!obj) return;
+    await api("POST", "/api/sessions", obj);
+    backdrop.remove();
+    loadSessions();
+  });
+  $(".ss-saveconn", modal).addEventListener("click", async () => {
+    const obj = collect();
+    if (!obj) return;
+    const saved = await api("POST", "/api/sessions", obj);
+    backdrop.remove();
+    loadSessions();
+    connectSession(saved);
+  });
+}
+
+/* ============================ serial modal ============================ */
+async function serialModal() {
+  let ports = [];
+  try { ports = await api("GET", "/api/serial/ports"); } catch (_) { }
+  const { backdrop, modal } = openModal(`
+    <div class="modal-head"><span>串口连接</span><button class="m-close">×</button></div>
+    <div class="modal-body">
+      ${ports.length ? `
+      <div class="form-row"><label>端口</label>
+        <select class="s-port">
+          ${ports.map((p) => `<option value="${p.port}">${p.port} — ${p.desc}</option>`).join("")}
+        </select></div>` : `<div class="form-hint">未检测到串口，手动输入：</div>
+      <div class="form-row"><label>端口</label><input class="s-port" placeholder="COM3"></div>`}
+      <div class="form-row"><label>波特率</label>
+        <select class="s-baud">
+          ${[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map((b) => `<option ${b === 115200 ? "selected" : ""}>${b}</option>`).join("")}
+        </select></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn sl-cancel">取消</button>
+      <button class="btn primary sl-ok">连接</button>
+    </div>`);
+  $(".sl-cancel", modal).addEventListener("click", () => backdrop.remove());
+  $(".sl-ok", modal).addEventListener("click", async () => {
+    const port = $(".s-port", modal).value.trim();
+    const baud = parseInt($(".s-baud", modal).value) || 115200;
+    if (!port) { toast("请输入串口", "error"); return; }
+    backdrop.remove();
+    try {
+      await openSerial({ kind: "serial", serial_port: port, baud });
+    } catch (e) { toast("串口连接失败: " + e.message, "error", 6000); }
+  });
+}
+
+/* ============================ new-tab menu ============================ */
+function newTabMenu() {
+  const btn = $("#btn-newtab");
+  const r = btn.getBoundingClientRect();
+  const items = [{ label: "SSH 会话…", action: () => sessionModal() }, "-"];
+  for (const sh of app.shells) items.push({ label: sh.label, action: () => openLocal(sh.id).catch((e) => toast(e.message, "error")) });
+  items.push("-");
+  items.push({ label: "串口连接…", action: serialModal });
+  showCtx(r.left, r.bottom + 4, items);
+}
+
+/* ============================ quick connect ============================ */
+function parseQuick(s) {
+  s = s.trim();
+  if (!s) return null;
+  const m = s.match(/^(?:(\S+)@)?([A-Za-z0-9._-]+)(?::(\d+))?$/);
+  if (!m) return null;
+  return { kind: "ssh", username: m[1] || "root", host: m[2], port: m[3] ? parseInt(m[3]) : 22, password: "" };
+}
+async function quickConnect() {
+  const params = parseQuick($("#quick-input").value);
+  if (!params) { toast("格式: user@host[:port]", "error"); return; }
+  try {
+    const t = await openSsh(params);
+    $("#quick-input").value = "";
+    return t;
+  } catch (e) {
+    if (/auth/i.test(String(e.message))) return sshAuthPrompt(params, null);
+    toast("连接失败: " + e.message, "error", 6000);
+  }
+}
+
+/* ============================ search ============================ */
+function toggleSearch(show) {
+  const bar = $("#searchbar");
+  if (show === undefined) show = bar.classList.contains("hidden");
+  bar.classList.toggle("hidden", !show);
+  if (show) { $("#search-input").focus(); $("#search-input").select(); }
+}
+function doSearch(backwards) {
+  const t = activeTab();
+  if (!t) return;
+  const q = $("#search-input").value;
+  if (!q) return;
+  const opts = {
+    decorations: {
+      matchBackground: "#e5c07b55", activeMatchBackground: "#e5534b88",
+      matchOverviewRuler: "#e5c07bcc", activeMatchColorOverviewRuler: "#e5534bcc",
+    },
+  };
+  try {
+    if (backwards) t.searchAddon.findPrevious(q, opts);
+    else t.searchAddon.findNext(q, opts);
+  } catch (_) { }
+}
+
+/* ============================ settings ============================ */
+function bumpFont(delta) {
+  settings.fontSize = Math.max(8, Math.min(32, settings.fontSize + delta));
+  applyFont();
+}
+function resetFont() { settings.fontSize = DEFAULT_SETTINGS.fontSize; applyFont(); }
+function applyFont() {
+  saveSettings();
+  for (const t of app.tabs.values()) {
+    try { t.term.options.fontSize = settings.fontSize; t.fit(); } catch (_) { }
+  }
+  updateStatusbar();
+}
+function settingsModal() {
+  const build = (aiCfg) => {
+    const { backdrop, modal } = openModal(`
+    <div class="modal-head"><span>设置</span><button class="m-close">×</button></div>
+    <div class="modal-body">
+      <div class="st-sub">终端</div>
+      <div class="form-row"><label>字号</label><input type="number" class="st-font" min="8" max="32" value="${settings.fontSize}"></div>
+      <div class="form-row"><label>字体</label><input class="st-family" value="${settings.fontFamily.replace(/"/g, "&quot;")}"></div>
+      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="100000" step="100" value="${settings.scrollback}"></div>
+      <div class="form-row"><label>主题</label>
+        <select class="st-theme">
+          <option value="dark" ${settings.theme === "dark" ? "selected" : ""}>深色</option>
+          <option value="light" ${settings.theme === "light" ? "selected" : ""}>浅色</option>
+        </select></div>
+
+      <div class="st-sub">AI 助手</div>
+      <div class="form-row"><label>模式</label>
+        <select class="ai-mode">
+          <option value="openai" ${aiCfg.mode !== "opencode" ? "selected" : ""}>OpenAI 兼容 API</option>
+          <option value="opencode" ${aiCfg.mode === "opencode" ? "selected" : ""}>本地 opencode</option>
+        </select></div>
+      <div class="ai-api-fields" ${aiCfg.mode === "opencode" ? 'style="display:none"' : ""}>
+        <div class="form-row"><label>API 地址</label><input class="ai-baseurl" spellcheck="false" value="${(aiCfg.base_url || "").replace(/"/g, "&quot;")}" placeholder="https://api.deepseek.com/v1"></div>
+        <div class="form-row"><label>API Key</label><input type="password" class="ai-key" value="${(aiCfg.api_key || "").replace(/"/g, "&quot;")}" placeholder="sk-…" autocomplete="off"></div>
+        <div class="form-row ai-model-row">
+          <label>模型</label>
+          <div class="ai-model-box">
+            <select class="ai-model"></select>
+            <button type="button" class="icon-btn ai-fetch-models" title="从网关获取模型列表">⟳</button>
+          </div>
+        </div>
+      </div>
+      <div class="ai-oc-fields" ${aiCfg.mode !== "opencode" ? 'style="display:none"' : ""}>
+        <div class="form-row ai-model-row">
+          <label>模型(可选)</label>
+          <div class="ai-model-box">
+            <select class="ai-oc-model"></select>
+            <button type="button" class="icon-btn ai-fetch-oc" title="获取本地 opencode 模型">⟳</button>
+          </div>
+        </div>
+      </div>
+      <div class="chk-row"><input type="checkbox" class="ai-confirm-cb" id="ai-confirm-cb" ${aiCfg.confirm !== false ? "checked" : ""}><label for="ai-confirm-cb">AI 执行命令前需要我确认</label></div>
+      <div class="form-hint ai-test-hint">兼容 OpenAI 接口的服务均可使用（DeepSeek / GLM / 通义 / Kimi / 豆包 / OpenAI…）</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn st-test">测试 AI 连接</button>
+      <button class="btn st-cancel">取消</button>
+      <button class="btn primary st-ok">保存</button>
+    </div>`);
+    return { backdrop, modal };
+  };
+
+  api("GET", "/api/ai/config").catch(() => ({ mode: "openai" })).then((aiCfg) => {
+    const { backdrop, modal } = build(aiCfg || { mode: "openai" });
+    const syncFields = () => {
+      const oc = $(".ai-mode", modal).value === "opencode";
+      $(".ai-api-fields", modal).style.display = oc ? "none" : "";
+      $(".ai-oc-fields", modal).style.display = oc ? "" : "none";
+    };
+    $(".ai-mode", modal).addEventListener("change", () => { syncFields(); autoFetchModels(); });
+    syncFields();
+
+    /* ---- model list auto-fetch ---- */
+    const modelHint = $(".ai-test-hint", modal);
+    const MANUAL = "__manual__";
+    const makeModelSelect = (sel, currentValue) => {
+      const s = $(sel, modal);
+      s.innerHTML = "";
+      if (currentValue) s.append(new Option(currentValue, currentValue, false, true));
+      else s.append(new Option("（待获取 / 手动输入）", "", true, true));
+      s.append(new Option("✎ 手动输入…", MANUAL));
+      s.dataset.prev = s.value;
+      s.addEventListener("change", async () => {
+        if (s.value === MANUAL) {
+          const v = await promptModal("模型名称", "模型 ID（如 deepseek-chat）", s.dataset.prev || "");
+          if (v) {
+            if (![...s.options].some((o) => o.value === v)) s.append(new Option(v, v));
+            s.value = v;
+          } else {
+            s.value = s.dataset.prev || "";
+          }
+        }
+        s.dataset.prev = s.value;
+      });
+      return s;
+    };
+    const fillModels = (sel, models, autoPick) => {
+      const s = $(sel, modal);
+      const cur = s.dataset.prev && s.dataset.prev !== MANUAL ? s.dataset.prev : "";
+      s.innerHTML = "";
+      const opts = models.slice();
+      if (cur && !opts.includes(cur)) opts.unshift(cur);
+      if (!opts.length) {
+        s.append(new Option("（待获取 / 手动输入）", "", true, true));
+      } else {
+        let pick = cur || (autoPick ? opts[0] : "");
+        for (const m of opts) s.append(new Option(m, m, false, m === pick));
+      }
+      s.append(new Option("✎ 手动输入…", MANUAL));
+      s.dataset.prev = s.value;
+    };
+    makeModelSelect(".ai-model", aiCfg.model);
+    makeModelSelect(".ai-oc-model", aiCfg.model);
+    const fetchModels = async () => {
+      const baseUrl = $(".ai-baseurl", modal).value.trim();
+      const apiKey = $(".ai-key", modal).value.trim();
+      if (!baseUrl || !apiKey) { modelHint.textContent = "填写 API 地址和 Key 后自动获取模型列表"; return; }
+      modelHint.textContent = "正在从网关获取模型…";
+      try {
+        const r = await api("POST", "/api/ai/models", { base_url: baseUrl, api_key: apiKey });
+        fillModels(".ai-model", r.models || [], true);
+        modelHint.textContent = `✓ 已获取 ${r.models.length} 个模型，点击模型栏下拉选择`;
+        modelHint.style.color = "var(--ok)";
+      } catch (e) {
+        modelHint.textContent = "✗ 获取模型失败: " + e.message;
+        modelHint.style.color = "var(--danger)";
+      }
+    };
+    const fetchOcModels = async () => {
+      try {
+        const r = await api("GET", "/api/ai/oc-models");
+        fillModels(".ai-oc-model", r.models || [], false);
+      } catch (_) { /* opencode not installed */ }
+    };
+    const autoFetchModels = () => {
+      if ($(".ai-mode", modal).value === "opencode") fetchOcModels();
+      else fetchModels();
+    };
+    $(".ai-fetch-models", modal).addEventListener("click", fetchModels);
+    $(".ai-fetch-oc", modal).addEventListener("click", fetchOcModels);
+    const debouncedFetch = debounce(fetchModels, 900);
+    $(".ai-baseurl", modal).addEventListener("input", debouncedFetch);
+    $(".ai-key", modal).addEventListener("input", debouncedFetch);
+    autoFetchModels();
+
+    const collectAi = () => ({
+      mode: $(".ai-mode", modal).value,
+      base_url: $(".ai-baseurl", modal).value.trim(),
+      api_key: $(".ai-key", modal).value.trim(),
+      model: ($(".ai-mode", modal).value === "opencode"
+        ? $(".ai-oc-model", modal).value.trim()
+        : $(".ai-model", modal).value.trim()),
+      confirm: $(".ai-confirm-cb", modal).checked,
+    });
+
+    $(".st-test", modal).addEventListener("click", async () => {
+      const hint = $(".ai-test-hint", modal);
+      hint.textContent = "测试中…";
+      try {
+        await api("POST", "/api/ai/config", collectAi());
+        const r = await api("POST", "/api/ai/test");
+        hint.textContent = r.ok ? "✓ 连接成功: " + (r.reply || "").slice(0, 40) : "✗ " + r.error;
+        hint.style.color = r.ok ? "var(--ok)" : "var(--danger)";
+      } catch (e) {
+        hint.textContent = "✗ " + e.message;
+        hint.style.color = "var(--danger)";
+      }
+    });
+
+    $(".st-cancel", modal).addEventListener("click", () => backdrop.remove());
+    $(".st-ok", modal).addEventListener("click", async () => {
+      settings.fontSize = Math.max(8, Math.min(32, parseInt($(".st-font", modal).value) || 14));
+      settings.fontFamily = $(".st-family", modal).value.trim() || DEFAULT_SETTINGS.fontFamily;
+      settings.scrollback = Math.max(100, Math.min(100000, parseInt($(".st-scroll", modal).value) || 5000));
+      settings.theme = $(".st-theme", modal).value;
+      saveSettings();
+      document.body.classList.toggle("light", settings.theme === "light");
+      for (const t of app.tabs.values()) {
+        try {
+          t.term.options.fontSize = settings.fontSize;
+          t.term.options.fontFamily = settings.fontFamily;
+          t.term.options.scrollback = settings.scrollback;
+          t.term.options.theme = XTERM_THEMES[settings.theme];
+          t.fit();
+        } catch (_) { }
+      }
+      try { await api("POST", "/api/ai/config", collectAi()); } catch (e) { toast("AI 配置保存失败: " + e.message, "error"); }
+      backdrop.remove();
+      toast("设置已保存", "ok");
+    });
+  });
+}
+
+/* ============================ statusbar ============================ */
+function updateStatusbar() {
+  const t = activeTab();
+  const left = $("#status-left");
+  const right = $("#status-right");
+  const cwdEl = $("#status-cwd");
+  if (!t) { left.textContent = "就绪"; right.textContent = "WindLite v0.1"; cwdEl.classList.add("hidden"); return; }
+  const stMap = { connected: ["已连接", "ok"], connecting: ["连接中…", "bad"], closed: ["已断开", "bad"], detached: ["已分离", "bad"] };
+  const [txt, cls] = stMap[t.status] || [t.status, "bad"];
+  left.textContent = t.kindIcon() + " " + t.title + " ";
+  const dot = el("span", "st-dot " + cls);
+  left.append(dot, txt);
+  right.textContent = `${t.cols}×${t.rows} · WindLite v0.1`;
+  /* live cwd of the active ssh tab (follow mode) */
+  if (t.kind === "ssh" && t.sftp && t.sftp.cwd) {
+    cwdEl.textContent = "📁 " + t.sftp.cwd;
+    cwdEl.classList.remove("hidden");
+  } else {
+    cwdEl.classList.add("hidden");
+  }
+}
+
+/* ============================ global keys & wiring ============================ */
+function isTyping(e) {
+  const tag = (e.target.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
+}
+window.addEventListener("keydown", (e) => {
+  if (isTyping(e)) {
+    if (e.key === "Escape") closeModal();
+    return;
+  }
+  if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "T" || e.key === "t")) {
+    e.preventDefault(); openLocal(app.shells[0].id).catch((err) => toast(err.message, "error"));
+  } else if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "N" || e.key === "n")) {
+    e.preventDefault(); sessionModal();
+  } else if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "F" || e.key === "f")) {
+    e.preventDefault(); toggleSearch(true);
+  } else if (e.altKey && !e.ctrlKey && /^[1-9]$/.test(e.key)) {
+    const tabs = Array.from(app.tabs.values());
+    const t = tabs[parseInt(e.key) - 1];
+    if (t) { e.preventDefault(); t.activate(); }
+  } else if (e.key === "Escape") {
+    if (!$("#searchbar").classList.contains("hidden")) toggleSearch(false);
+  }
+});
+
+function setSidebarCollapsed(collapsed) {
+  $("#sidebar").classList.toggle("collapsed", collapsed);
+  $("#btn-expand").classList.toggle("shown", collapsed);
+  localStorage.setItem("windlite.sidebarCollapsed", collapsed ? "1" : "");
+  setTimeout(() => { const t = activeTab(); if (t) t.fit(); }, 200);
+}
+
+/* sidebar sub-tabs: sessions history / remote files (MobaXterm-style) */
+function setSideTab(name) {
+  $$(".side-tab").forEach((b) => b.classList.toggle("active", b.dataset.side === name));
+  $("#side-sessions").classList.toggle("hidden", name !== "sessions");
+  $("#side-files").classList.toggle("hidden", name !== "files");
+  if (name === "files") refreshSideFiles();
+}
+
+/* show the active tab's remote file browser inside the sidebar */
+function refreshSideFiles() {
+  const empty = $("#side-files-empty");
+  for (const tab of app.tabs.values()) {
+    if (tab.sftp) tab.sftp.hide();
+  }
+  const t = activeTab();
+  if (t && t.kind === "ssh" && t.sftp) {
+    t.sftp.show();
+    empty.classList.add("hidden");
+  } else {
+    empty.classList.remove("hidden");
+  }
+}
+
+function wireUi() {
+  $("#btn-collapse").addEventListener("click", () => setSidebarCollapsed(true));
+  $("#btn-expand").addEventListener("click", () => setSidebarCollapsed(false));
+  $$(".side-tab").forEach((b) =>
+    b.addEventListener("click", () => setSideTab(b.dataset.side)));
+  $("#btn-new-session").addEventListener("click", () => sessionModal());
+  $("#btn-quick-go").addEventListener("click", quickConnect);
+  $("#quick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") quickConnect(); });
+
+  $("#btn-newtab").addEventListener("click", newTabMenu);
+  $("#btn-settings").addEventListener("click", settingsModal);
+  $("#btn-search").addEventListener("click", () => toggleSearch(true));
+  $("#btn-transfers").addEventListener("click", () => {
+    transfers.isVisible() ? transfers.hide() : transfers.show();
+  });
+  $("#btn-sftp").addEventListener("click", () => {
+    const t = activeTab();
+    if (!t || t.kind !== "ssh") { toast("当前标签不支持 SFTP（仅 SSH 会话）"); return; }
+    if ($("#sidebar").classList.contains("collapsed")) setSidebarCollapsed(false);
+    setSideTab("files");
+  });
+
+  $("#search-input").addEventListener("input", () => doSearch(false));
+  $("#search-next").addEventListener("click", () => doSearch(false));
+  $("#search-prev").addEventListener("click", () => doSearch(true));
+  $("#search-close").addEventListener("click", () => toggleSearch(false));
+  $("#search-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.shiftKey ? doSearch(true) : doSearch(false); }
+    if (e.key === "Escape") toggleSearch(false);
+  });
+}
+
+/* ============================ init ============================ */
+function keepAlive() {
+  /* tell the backend server the UI window is still open */
+  try {
+    const ws = new WebSocket(`ws://${location.host}/ws/app`);
+    ws.onclose = () => setTimeout(keepAlive, 3000);
+    ws.onerror = () => { try { ws.close(); } catch (_) { } };
+  } catch (_) { }
+}
+
+(async function init() {
+  document.body.classList.toggle("light", settings.theme === "light");
+  wireUi();
+  if (localStorage.getItem("windlite.sidebarCollapsed")) {
+    $("#sidebar").classList.add("collapsed");
+    $("#btn-expand").classList.add("shown");
+  }
+  keepAlive();
+  loadSessions();
+  try {
+    const shells = await api("GET", "/api/local/shells");
+    if (Array.isArray(shells) && shells.length) app.shells = shells;
+  } catch (_) { }
+  updateStatusbar();
+  /* open an initial local terminal, like WindTerm does */
+  const initial = app.shells.find((s) => s.id === "pwsh") || app.shells[0];
+  if (initial) openLocal(initial.id).catch(() => { });
+})();
