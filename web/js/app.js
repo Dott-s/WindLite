@@ -2049,16 +2049,44 @@ function wireUi() {
 }
 
 /* ============================ init ============================ */
+let kaFails = 0;
 function keepAlive() {
-  /* tell the backend server the UI window is still open */
+  /* tell the backend server the UI window is still open.
+     After repeated failures (server exited / restarted) the page steps
+     down to the tiny standby.html, releasing all terminal memory. */
   try {
     const ws = new WebSocket(`ws://${location.host}/ws/app`);
-    ws.onclose = () => setTimeout(keepAlive, 3000);
+    ws.onopen = () => { kaFails = 0; };
+    ws.onclose = () => {
+      kaFails++;
+      if (kaFails >= 3) location.replace("/standby.html?mode=wait");
+      else setTimeout(keepAlive, 3000);
+    };
     ws.onerror = () => { try { ws.close(); } catch (_) { } };
   } catch (_) { }
 }
 
+/* single-page dedup: when WindLite is opened again in a second tab,
+   the newer tab steps down to standby.html instead of doubling memory */
+function dedupTabs() {
+  if (!("BroadcastChannel" in window)) return;
+  const bc = new BroadcastChannel("windlite");
+  const myStart = Date.now() + Math.random();
+  let olderExists = false;
+  bc.onmessage = (e) => {
+    const m = e.data || {};
+    if (m.type === "ping") bc.postMessage({ type: "pong", start: myStart });
+    else if (m.type === "pong" && m.start < myStart) olderExists = true;
+  };
+  bc.postMessage({ type: "ping", start: myStart });
+  setTimeout(() => {
+    if (olderExists) location.replace("/standby.html?mode=dup");
+    try { bc.close(); } catch (_) { }
+  }, 600);
+}
+
 (async function init() {
+  dedupTabs();
   document.body.classList.toggle("light", settings.theme === "light");
   wireUi();
   if (localStorage.getItem("windlite.sidebarCollapsed")) {

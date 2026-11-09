@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>WindLite</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #1e2025; color: #8b8f99;
+    font: 13px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    text-align: center; user-select: text;
+  }
+  .box { max-width: 420px; padding: 24px; }
+  .dot {
+    display: inline-block; width: 8px; height: 8px; margin-right: 8px;
+    border-radius: 50%; background: #e6a23c; animation: blink 1.2s infinite;
+  }
+  @keyframes blink { 50% { opacity: .25; } }
+  a { color: #3d8bfd; }
+</style>
+</head>
+<body>
+<div class="box">
+  <div id="msg"><span class="dot"></span>与服务失去连接，等待恢复…</div>
+</div>
+<script>
+  var mode = new URLSearchParams(location.search).get("mode") || "wait";
+  var msg = document.getElementById("msg");
+  if (mode === "dup") {
+    msg.textContent = "WindLite 已在其他标签页打开，可关闭本页";
+  } else {
+    (function poll() {
+      fetch("/api/ping", { cache: "no-store" })
+        .then(function (r) {
+          if (r.ok) { location.replace("/"); return; }
+          setTimeout(poll, 3000);
+        })
+        .catch(function () { setTimeout(poll, 3000); });
+    })();
+  }
+</script>
+</body>
+</html>

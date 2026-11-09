@@ -863,6 +863,41 @@ def pick_port():
     return port
 
 
+DEFAULT_PORT = 11833
+
+
+def try_port(preferred):
+    """Use the preferred fixed port so browser tabs survive restarts;
+    fall back to a random port when it is taken."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", preferred))
+        s.close()
+        return preferred
+    except OSError:
+        return pick_port()
+
+
+def _http_ping(port):
+    try:
+        import urllib.request
+        with urllib.request.urlopen(
+                "http://127.0.0.1:%d/api/ping" % port, timeout=1.5) as r:
+            return b"windlite" in r.read()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def detect_running():
+    """Return the port of an already running WindLite instance, else 0."""
+    try:
+        d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        p = int(d.get("port", 0))
+    except Exception:  # noqa: BLE001
+        return 0
+    return p if (p and _http_ping(p)) else 0
+
+
 def find_edge():
     for cand in (
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -907,6 +942,8 @@ def make_app(port):
     app.router.add_static("/js/", WEB / "js")
     app.router.add_static("/vendor/", WEB / "vendor")
 
+    app.router.add_get("/api/ping", lambda r: web.json_response({"app": "windlite"}))
+    app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
     app.router.add_get("/api/sessions", sessions_list)
     app.router.add_post("/api/sessions", sessions_save)
     app.router.add_delete("/api/sessions/{sid}", sessions_delete)
@@ -947,7 +984,14 @@ async def on_cleanup(app):
 
 
 def main():
-    port = pick_port()
+    # single instance: if WindLite is already running, just open a tab
+    existing = detect_running()
+    if existing:
+        url = "http://127.0.0.1:%d" % existing
+        print("WindLite already running at %s" % url)
+        open_window(url, prefer_app="--app" in sys.argv)
+        return
+    port = try_port(DEFAULT_PORT)
     use_app_window = "--app" in sys.argv   # default: open in the default browser
     app = make_app(port)
     app.on_startup.append(on_startup)

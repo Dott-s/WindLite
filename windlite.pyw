@@ -18,8 +18,8 @@ STATE = Path.home() / ".windterm-lite" / "runtime.json"
 def alive(port):
     try:
         with urllib.request.urlopen(
-                "http://127.0.0.1:%d/" % port, timeout=2) as r:
-            return r.status == 200
+                "http://127.0.0.1:%d/api/ping" % port, timeout=2) as r:
+            return b"windlite" in r.read()
     except Exception:  # noqa: BLE001
         return False
 
