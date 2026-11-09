@@ -186,6 +186,10 @@ body {
 .sftp tr.row.sel { background: rgba(61, 139, 253, .18); }
 .sftp .f-name { display: flex; align-items: center; gap: 6px; }
 .sftp .col-size, .sftp .col-perm, .sftp .col-mtime { color: var(--fg-dim); font-size: 11px; }
+.sftp td.col-more {
+  color: var(--fg-dim); text-align: center; padding: 8px 6px;
+  border-top: 1px dashed var(--border); font-size: 11.5px;
+}
 .sftp-status {
   padding: 4px 10px; border-top: 1px solid var(--border); color: var(--fg-dim);
   font-size: 11px; height: 22px; overflow: hidden; white-space: nowrap;

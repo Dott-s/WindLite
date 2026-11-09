@@ -144,7 +144,7 @@ window.addEventListener("blur", hideCtx);
 const DEFAULT_SETTINGS = {
   fontSize: 14,
   fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace",
-  scrollback: 5000,
+  scrollback: 2000,
   theme: "dark",
 };
 const XTERM_THEMES = {
@@ -1113,6 +1113,38 @@ class SftpPanel {
       <div class="sftp-status">未连接</div>
       <input type="file" class="sf-files" multiple style="display:none">`;
     this.tbody = $("tbody", this.el);
+    this._entries = new Map();
+
+    /* event delegation: 3 listeners for the whole table instead of 3 per row */
+    this.tbody.addEventListener("click", (e) => {
+      const tr = e.target.closest("tr.row");
+      if (!tr) return;
+      $$(".row", this.tbody).forEach((r) => r.classList.remove("sel"));
+      tr.classList.add("sel");
+      this.selName = tr.dataset.name;
+    });
+    this.tbody.addEventListener("dblclick", (e) => {
+      const tr = e.target.closest("tr.row");
+      if (!tr) return;
+      const ent = this._entries.get(tr.dataset.name);
+      if (!ent) return;
+      if (ent.is_dir) this.load(this.cwd.replace(/\/$/, "") + "/" + ent.name);
+      else this.download(ent.name);
+    });
+    this.tbody.addEventListener("contextmenu", (e) => {
+      const tr = e.target.closest("tr.row");
+      if (!tr) return;
+      e.preventDefault();
+      if (!tr.classList.contains("sel")) tr.click();
+      const ent = this._entries.get(tr.dataset.name);
+      if (!ent) return;
+      showCtx(e.clientX, e.clientY, [
+        { label: "下载", action: () => this.download(ent.name) },
+        { label: "重命名", action: () => this.rename(ent.name) },
+        { label: "删除", danger: true, action: () => this.remove(ent.name, ent.is_dir) },
+      ]);
+    });
+
     this.pathInput = $(".sftp-path", this.el);
     this.statusEl = $(".sftp-status", this.el);
 
@@ -1286,7 +1318,13 @@ class SftpPanel {
 
   render(entries) {
     this.tbody.innerHTML = "";
-    for (const ent of entries) {
+    this._entries = new Map(entries.map((x) => [x.name, x]));
+    /* cap rendered rows: huge directories would otherwise create tens of
+       thousands of DOM nodes and listeners (browser memory) */
+    const MAX = 800;
+    const shown = entries.length > MAX ? entries.slice(0, MAX) : entries;
+    const frag = document.createDocumentFragment();
+    for (const ent of shown) {
       const tr = el("tr", "row");
       tr.dataset.name = ent.name;
       tr.dataset.dir = ent.is_dir ? "1" : "";
@@ -1299,26 +1337,17 @@ class SftpPanel {
       tr.append(el("td", "col-size", ent.is_dir ? "-" : fmtSize(ent.size)));
       tr.append(el("td", "col-perm", ent.mode));
       tr.append(el("td", "col-mtime", fmtTime(ent.mtime)));
-      tr.addEventListener("click", () => {
-        $$(".row", this.tbody).forEach((r) => r.classList.remove("sel"));
-        tr.classList.add("sel");
-        this.selName = ent.name;
-      });
-      tr.addEventListener("dblclick", () => {
-        if (ent.is_dir) this.load(this.cwd.replace(/\/$/, "") + "/" + ent.name);
-        else this.download(ent.name);
-      });
-      tr.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        if (!tr.classList.contains("sel")) tr.click();
-        showCtx(e.clientX, e.clientY, [
-          { label: "下载", action: () => this.download(ent.name) },
-          { label: "重命名", action: () => this.rename(ent.name) },
-          { label: "删除", danger: true, action: () => this.remove(ent.name, ent.is_dir) },
-        ]);
-      });
-      this.tbody.append(tr);
+      frag.append(tr);
     }
+    if (entries.length > MAX) {
+      const tr = el("tr", "row");
+      const td = el("td", "col-more");
+      td.colSpan = 4;
+      td.textContent = `已显示前 ${MAX} 项（共 ${entries.length} 项），其余未渲染以节省内存`;
+      tr.append(td);
+      frag.append(tr);
+    }
+    this.tbody.append(frag);
   }
 
   fullPath(name) { return this.cwd.replace(/\/$/, "") + "/" + name; }
@@ -1735,7 +1764,7 @@ function settingsModal() {
       <div class="st-sub">终端</div>
       <div class="form-row"><label>字号</label><input type="number" class="st-font" min="8" max="32" value="${settings.fontSize}"></div>
       <div class="form-row"><label>字体</label><input class="st-family" value="${settings.fontFamily.replace(/"/g, "&quot;")}"></div>
-      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="100000" step="100" value="${settings.scrollback}"></div>
+      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="30000" step="100" value="${settings.scrollback}"></div>
       <div class="form-row"><label>主题</label>
         <select class="st-theme">
           <option value="dark" ${settings.theme === "dark" ? "selected" : ""}>深色</option>
@@ -1890,7 +1919,7 @@ function settingsModal() {
     $(".st-ok", modal).addEventListener("click", async () => {
       settings.fontSize = Math.max(8, Math.min(32, parseInt($(".st-font", modal).value) || 14));
       settings.fontFamily = $(".st-family", modal).value.trim() || DEFAULT_SETTINGS.fontFamily;
-      settings.scrollback = Math.max(100, Math.min(100000, parseInt($(".st-scroll", modal).value) || 5000));
+      settings.scrollback = Math.max(100, Math.min(30000, parseInt($(".st-scroll", modal).value) || 2000));
       settings.theme = $(".st-theme", modal).value;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
