@@ -290,7 +290,7 @@ const transfers = new (class TransferManager {
       item.fill.style.width = "100%";
       const secs = item._t0 ? (performance.now() - item._t0) / 1000 : 0;
       item.meta.textContent = fmtSize(item.size) + " · " + secs.toFixed(1) + "s";
-      if (item.direction === "up" && item.tab.sftp && item.tab.sftp.isVisible()) {
+      if (item.direction === "up" && item.tab.sftp) {
         item.tab.sftp.refreshSoon();
       }
     }
@@ -569,6 +569,11 @@ class TermTab {
           `上传 ${files.length} 个文件`, "上传到远端目录", pre || "");
         if (!dir || !dir.trim()) return;
         const target = dir.trim();
+        /* user chose a different dir than the panel is showing: keep the
+           panel there instead of letting follow jump away right after */
+        if (target !== (pre || "").replace(/\/+$/, "")) {
+          this.sftp.setFollow(false, true);
+        }
         for (const f of files) transfers.upload(this, f, target);
         this.sftp.show();
         setSideTab("files");
@@ -623,7 +628,10 @@ class TermTab {
       this.term.write(""); // noop refresh
       this.ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows }));
       this.fit();
-      if (this.kind === "ssh") monitor.refresh();
+      if (this.kind === "ssh") {
+        monitor.refresh();
+        if (this.sftp) this.sftp.pollCwd();   /* start cwd tracking right away */
+      }
       updateStatusbar();
     };
     this.ws.onmessage = (ev) => {
@@ -1099,7 +1107,6 @@ class SftpPanel {
     this.el.innerHTML = `
       <div class="sftp-head">
         <button class="icon-btn sf-follow" title="跟随终端目录">📍</button>
-        <button class="icon-btn sf-zap" title="启用精确目录跟踪（在当前 shell 注册 OSC 7 上报）">⚡</button>
         <button class="icon-btn sf-up" title="上级目录">↑</button>
         <input class="sftp-path" spellcheck="false" title="输入路径后回车">
         <button class="icon-btn sf-refresh" title="刷新">⟳</button>
@@ -1126,6 +1133,7 @@ class SftpPanel {
     this.tbody.addEventListener("dblclick", (e) => {
       const tr = e.target.closest("tr.row");
       if (!tr) return;
+      if (tr.dataset.name === "..") { this.goUp(); return; }
       const ent = this._entries.get(tr.dataset.name);
       if (!ent) return;
       if (ent.is_dir) this.load(this.cwd.replace(/\/$/, "") + "/" + ent.name);
@@ -1150,9 +1158,8 @@ class SftpPanel {
 
     $(".sf-follow", this.el).addEventListener("click", () => {
       this.setFollow(!this.follow);
-      if (this.follow) this.checkFollow();
+      if (this.follow) this.pollCwd();
     });
-    $(".sf-zap", this.el).addEventListener("click", () => this.enableOsc7());
     $(".sf-up", this.el).addEventListener("click", () => this.goUp());
     $(".sf-refresh", this.el).addEventListener("click", () => this.load(this.cwd || "."));
     $(".sf-mkdir", this.el).addEventListener("click", () => this.mkdir());
@@ -1199,8 +1206,9 @@ class SftpPanel {
     this.follow = v;
     const btn = $(".sf-follow", this.el);
     btn.classList.toggle("on", v);
-    btn.title = v ? "跟随终端目录：已开启（在面板中手动浏览会暂时关闭）"
-                  : "跟随终端目录：已关闭，点击开启";
+    btn.title = v ? "跟随终端目录：已开启（在面板中手动浏览会暂时关闭，终端 cd 后自动恢复）"
+                  : "跟随终端目录：已暂停，点击开启（终端 cd 后也会自动恢复）";
+    if (!v) this._pauseCwd = null;   /* baseline captured on the next poll */
     if (!silent) toast(v ? "📍 已开启跟随终端目录" : "📍 已暂停跟随终端目录");
   }
 
@@ -1232,31 +1240,6 @@ class SftpPanel {
     return null;
   }
 
-  /* inject an OSC 7 reporter into the live shell: exact cwd on every prompt */
-  async enableOsc7() {
-    if (!this.tab._wsOpen()) { toast("会话未连接", "error"); return; }
-    const ok = await confirmModal(
-      "启用精确目录跟踪？<br>" +
-      "将向当前 SSH 会话发送一行命令，在 shell 里注册目录上报钩子" +
-      "（仅本次 shell 会话有效，不修改服务器任何文件，bash/zsh 均支持）。");
-    if (!ok) return;
-    const cmd =
-      "__wlite_cwd(){ printf '\\033]7;file://%s%s\\033\\\\' \"$HOSTNAME\" \"$PWD\"; }; " +
-      'if [ -n "${ZSH_VERSION:-}" ]; then precmd_functions+=(__wlite_cwd); ' +
-      'else PROMPT_COMMAND="__wlite_cwd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"; fi; __wlite_cwd\n';
-    try {
-      this.tab.ws.send(enc.encode(cmd));
-    } catch (e) {
-      toast("发送失败: " + e.message, "error");
-      return;
-    }
-    this.setFollow(true);
-    const btn = $(".sf-zap", this.el);
-    btn.classList.add("on");
-    btn.title = "精确目录跟踪：已启用（当前 shell 会话内有效）";
-    toast("⚡ 精确目录跟踪已启用，cd 时左侧面板将实时跟随");
-  }
-
   async checkFollow(oscPath) {
     if (!this.follow || this.tab.zmodemActive) return;
     let cand = oscPath || this.parsePromptCwd();
@@ -1280,12 +1263,32 @@ class SftpPanel {
 
   /* active probe: exact cwd straight from the remote shell's /proc entry */
   async pollCwd() {
-    if (!this.follow || this.tab.zmodemActive) return;
-    let r;
+    if (this.tab.zmodemActive) return;
+    let r = null;
     try {
       r = await api("GET", `/api/tabs/${this.tab.id}/sftp/cwd`);
-    } catch (_) { return; }
-    if (r.cwd && r.cwd !== this.cwd) this.load(r.cwd, false);
+    } catch (_) { /* probe unsupported: fall back below */ }
+    const probe = r && r.cwd;
+    if (this.follow) {
+      if (probe) {
+        if (probe !== this.cwd) this.load(probe, false);
+      } else {
+        /* /proc probe unavailable: try the prompt-line heuristic instead */
+        if (!this.cwd) { try { await this.load(".", false); } catch (_) { } }
+        else this.checkFollow();
+      }
+      return;
+    }
+    /* follow paused by manual browsing: auto-resume once the shell moves
+       to a different directory than when tracking was paused */
+    if (probe) {
+      if (this._pauseCwd == null) this._pauseCwd = probe;
+      else if (probe !== this._pauseCwd) {
+        this.setFollow(true, true);
+        this.load(probe, false);
+        this.setStatus("📍 " + probe);
+      }
+    }
   }
 
   dispose() {
@@ -1324,6 +1327,20 @@ class SftpPanel {
     const MAX = 800;
     const shown = entries.length > MAX ? entries.slice(0, MAX) : entries;
     const frag = document.createDocumentFragment();
+    /* ".." row: go to the parent directory (like a regular file manager) */
+    if (this.cwd && this.cwd !== "/") {
+      const tr = el("tr", "row row-up");
+      tr.dataset.name = "..";
+      tr.dataset.dir = "1";
+      const td = el("td");
+      td.colSpan = 4;
+      const f = el("span", "f-name");
+      f.append(el("span", "", "📁"));
+      f.append(el("span", "f-nm", ".."));
+      td.append(f);
+      tr.append(td);
+      frag.append(tr);
+    }
     for (const ent of shown) {
       const tr = el("tr", "row");
       tr.dataset.name = ent.name;
