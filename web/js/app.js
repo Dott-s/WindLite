@@ -925,7 +925,9 @@ const aiPanel = new (class AIPanel {
     });
     window.addEventListener("mousemove", (e) => {
       if (!drag) return;
-      const nh = Math.max(60, Math.min(drag.h + (drag.y - e.clientY), this.el.offsetHeight - 200));
+      /* divider follows the pointer: dragging down grows the terminal
+         area (it sits above the splitter), dragging up grows the chat */
+      const nh = Math.max(60, Math.min(drag.h + (e.clientY - drag.y), this.el.offsetHeight - 200));
       term.style.height = nh + "px";
     });
     window.addEventListener("mouseup", () => {
