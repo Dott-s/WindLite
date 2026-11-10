@@ -934,6 +934,43 @@ async def on_startup(app):
     asyncio.get_running_loop().create_task(_trim_later())
 
 
+# Serve index.html with cache-busting version stamps on every asset URL:
+# any change to js/css/vendor files changes the version, so the browser can
+# never keep running a stale app.js after an update.
+import hashlib
+import re as _re
+
+_ASSET_URL_RE = _re.compile(r'(src|href)="(/(?:js|css|vendor)/[^"?]+)"')
+_index_cache = {"key": None, "body": ""}
+
+
+def _asset_version():
+    h = hashlib.md5()
+    for p in sorted((WEB / "js").glob("*")) + \
+            sorted((WEB / "css").glob("*")) + sorted((WEB / "vendor").glob("*")):
+        if p.is_file():
+            h.update(("%s:%d" % (p.name, p.stat().st_mtime)).encode())
+    return h.hexdigest()[:8]
+
+
+async def index(request):
+    p = WEB / "index.html"
+    try:
+        key = (p.stat().st_mtime, _asset_version())
+    except OSError:
+        return web.FileResponse(p)
+    if _index_cache["key"] != key:
+        body = p.read_text(encoding="utf-8")
+        v = key[1]
+        body = _ASSET_URL_RE.sub(
+            lambda m: '%s="%s?v=%s"' % (m.group(1), m.group(2), v), body)
+        _index_cache["key"] = key
+        _index_cache["body"] = body
+    resp = web.Response(text=_index_cache["body"], content_type="text/html")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 def make_app(port):
     @web.middleware
     async def _no_cache_mw(request, handler):
@@ -949,7 +986,7 @@ def make_app(port):
     app = web.Application(client_max_size=1024 ** 3,  # 1GB uploads
                           middlewares=[_no_cache_mw])
     app["tabs"] = TabManager()
-    app.router.add_get("/", lambda r: web.FileResponse(WEB / "index.html"))
+    app.router.add_get("/", index)
     app.router.add_static("/css/", WEB / "css")
     app.router.add_static("/js/", WEB / "js")
     app.router.add_static("/vendor/", WEB / "vendor")
