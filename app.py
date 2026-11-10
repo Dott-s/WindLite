@@ -935,7 +935,19 @@ async def on_startup(app):
 
 
 def make_app(port):
-    app = web.Application(client_max_size=1024 ** 3)  # 1GB uploads
+    @web.middleware
+    async def _no_cache_mw(request, handler):
+        """Always revalidate app pages/assets so UI updates show up
+        immediately (the browser would otherwise serve a stale cached
+        app.js after every restart)."""
+        resp = await handler(request)
+        if (request.path == "/" or request.path.startswith(
+                ("/js/", "/css/", "/vendor/", "/standby"))):
+            resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+    app = web.Application(client_max_size=1024 ** 3,  # 1GB uploads
+                          middlewares=[_no_cache_mw])
     app["tabs"] = TabManager()
     app.router.add_get("/", lambda r: web.FileResponse(WEB / "index.html"))
     app.router.add_static("/css/", WEB / "css")
@@ -944,6 +956,7 @@ def make_app(port):
 
     app.router.add_get("/api/ping", lambda r: web.json_response({"app": "windlite"}))
     app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
+    app.router.add_get("/favicon.ico", lambda r: web.FileResponse(ROOT / "assets" / "icon.ico"))
     app.router.add_get("/api/sessions", sessions_list)
     app.router.add_post("/api/sessions", sessions_save)
     app.router.add_delete("/api/sessions/{sid}", sessions_delete)
