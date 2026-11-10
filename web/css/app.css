@@ -404,10 +404,11 @@ body {
 #ai-split { height: 4px; flex: none; cursor: row-resize; background: rgba(255, 255, 255, .05); position: relative; }
 #ai-split:hover, #ai-split.dragging { background: var(--accent); }
 /* VSCode-style junction handle: where the terminal/chat split meets the
-   panel border - diagonal drag resizes both axes at once */
+   panel border - diagonal drag resizes both axes at once (all-scroll =
+   the sun-like circle cursor VSCode shows at split junctions) */
 #ai-junction {
   position: absolute; left: -4px; top: -5px; width: 14px; height: 14px;
-  cursor: nwse-resize; z-index: 40; border-radius: 3px;
+  cursor: all-scroll; z-index: 40; border-radius: 3px;
 }
 #ai-junction:hover, #ai-junction.dragging { background: var(--accent); }
 
