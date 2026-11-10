@@ -1599,6 +1599,9 @@ function renderTree() {
     if (!groups.has(g)) groups.set(g, []);
     groups.get(g).push(s);
   }
+  /* user-created groups that don't have any session yet stay visible */
+  for (const g of JSON.parse(localStorage.getItem("windlite.extraGroups") || "[]"))
+    if (!groups.has(g)) groups.set(g, []);
   const closed = new Set(JSON.parse(localStorage.getItem("windlite.closedGroups") || "[]"));
   /* move a session into a group (persisted immediately) */
   const moveToGroup = async (sid, target) => {
@@ -1610,6 +1613,15 @@ function renderTree() {
       await api("POST", "/api/sessions", sess);
       loadSessions();
     } catch (e) { toast("移动会话失败: " + e.message, "error"); }
+  };
+  /* keep the extra (empty) group list in sync on rename / delete */
+  const renameExtraGroup = (from, to) => {
+    try {
+      const extras = new Set(JSON.parse(localStorage.getItem("windlite.extraGroups") || "[]"));
+      if (!extras.delete(from)) return;
+      if (to) extras.add(to);
+      localStorage.setItem("windlite.extraGroups", JSON.stringify([...extras]));
+    } catch (_) { /* corrupt list - ignore */ }
   };
   for (const [g, items] of groups) {
     const gd = el("div", "tree-group" + (closed.has(g) ? " closed" : ""));
@@ -1630,6 +1642,7 @@ function renderTree() {
         { label: "重命名分组", action: async () => {
           const nn = await promptModal("重命名分组", "新分组名", g);
           if (!nn || nn === g) return;
+          renameExtraGroup(g, nn);
           for (const s of items) {
             s.group = nn === "默认" ? "" : nn;
             await api("POST", "/api/sessions", s).catch(() => { });
@@ -1639,6 +1652,7 @@ function renderTree() {
         "-",
         { label: `删除分组（含 ${items.length} 个会话）`, danger: true, action: async () => {
           if (!(await confirmModal(`删除分组 <b>${g}</b> 及其中 ${items.length} 个会话？`))) return;
+          renameExtraGroup(g, null);
           for (const s of items) await api("DELETE", "/api/sessions/" + s.id).catch(() => { });
           loadSessions();
         } },
@@ -1660,6 +1674,7 @@ function renderTree() {
     });
     gd.append(head);
     const list = el("div", "tree-items");
+    if (!items.length) list.append(el("div", "tree-empty-hint", "（空分组，可拖入会话）"));
     for (const s of items) {
       const it = el("div", "tree-item");
       it.dataset.sid = s.id;
@@ -2287,6 +2302,25 @@ function wireUi() {
   $$(".side-tab").forEach((b) =>
     b.addEventListener("click", () => setSideTab(b.dataset.side)));
   $("#btn-new-session").addEventListener("click", () => sessionModal());
+  /* right-click empty space in the session tree: create a group */
+  $("#session-tree").addEventListener("contextmenu", (e) => {
+    if (e.target.closest(".tree-item") || e.target.closest(".tree-group-head")) return;
+    e.preventDefault();
+    showCtx(e.clientX, e.clientY, [
+      { label: "新建分组", action: async () => {
+        const name = await promptModal("新建分组", "分组名", "");
+        if (!name) return;
+        try {
+          const extras = new Set(JSON.parse(localStorage.getItem("windlite.extraGroups") || "[]"));
+          extras.add(name);
+          localStorage.setItem("windlite.extraGroups", JSON.stringify([...extras]));
+        } catch (_) { }
+        renderTree();
+      } },
+      "-",
+      { label: "新建会话", action: () => sessionModal() },
+    ]);
+  });
   $("#btn-quick-go").addEventListener("click", quickConnect);
   $("#quick-input").addEventListener("keydown", (e) => { if (e.key === "Enter") quickConnect(); });
 

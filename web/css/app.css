@@ -116,6 +116,7 @@ body {
 .tree-item .t-name { overflow: hidden; text-overflow: ellipsis; }
 .tree-item .t-sub { color: var(--fg-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 .tree-empty { color: var(--fg-dim); font-size: 12px; padding: 14px 10px; text-align: center; }
+.tree-empty-hint { color: var(--fg-dim); font-size: 11px; font-style: italic; padding: 2px 8px 4px 28px; }
 /* drag & drop sessions between groups */
 .tree-item[draggable="true"] { -webkit-user-drag: element; }
 .tree-item.dragging { opacity: .35; }
