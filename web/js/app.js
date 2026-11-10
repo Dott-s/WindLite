@@ -491,7 +491,13 @@ class TermTab {
       if (ev.type !== "keydown") return true;
       const ctrl = ev.ctrlKey && !ev.metaKey;
       if (ctrl && ev.shiftKey && (ev.key === "C" || ev.key === "c")) { this.copySelection(); return false; }
-      if (ctrl && ev.shiftKey && (ev.key === "V" || ev.key === "v")) { this.paste(); return false; }
+      if (ctrl && ev.shiftKey && (ev.key === "V" || ev.key === "v")) {
+        // block the browser's native paste-as-plain-text: xterm's hidden
+        // textarea also fires a paste event and would send it twice
+        ev.preventDefault();
+        this.paste();
+        return false;
+      }
       if (ctrl && ev.shiftKey && (ev.key === "F" || ev.key === "f")) { toggleSearch(true); return false; }
       if (ctrl && !ev.shiftKey && (ev.key === "w" || ev.key === "W")) { this.close(); return false; }
       if (ctrl && (ev.key === "=" || ev.key === "+")) { bumpFont(1); return false; }
