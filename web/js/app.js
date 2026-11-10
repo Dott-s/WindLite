@@ -963,11 +963,28 @@ const aiPanel = new (class AIPanel {
     return h;
   }
 
+  mdRender(text) {
+    // full markdown (GFM tables, lists, headings, links) for assistant replies
+    if (window.marked && window.DOMPurify) {
+      try {
+        const html = window.marked.parse(text || "", { gfm: true, breaks: true });
+        return window.DOMPurify.sanitize(html);
+      } catch (e) { /* fall back below */ }
+    }
+    return this.mdLite(text);
+  }
+
   addMsg(role, text) {
     this._removeThinking();
     if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
     const m = el("div", "ai-msg " + role);
-    m.innerHTML = this.mdLite(text);
+    if (role === "assistant") {
+      m.classList.add("ai-md");
+      m.innerHTML = this.mdRender(text);
+      m.querySelectorAll("a").forEach(a => { a.target = "_blank"; a.rel = "noopener"; });
+    } else {
+      m.innerHTML = this.mdLite(text);
+    }
     this.msgs.append(m);
     this.scroll();
     return m;
