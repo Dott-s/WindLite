@@ -2445,6 +2445,15 @@ function dedupTabs() {
 
 (async function init() {
   dedupTabs();
+  /* the app is a single-page terminal - block browser back navigation
+     (mouse side button / Alt+Left / touchpad swipe) from leaving it */
+  try {
+    history.pushState(null, null, location.href);
+    window.addEventListener("popstate", () => {
+      history.pushState(null, null, location.href);
+      toast("终端应用不支持回退", "info", 1400);
+    });
+  } catch (_) { /* ignore */ }
   document.body.classList.toggle("light", settings.theme === "light");
   wireUi();
   if (localStorage.getItem("windlite.sidebarCollapsed")) {
