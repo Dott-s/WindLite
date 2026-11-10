@@ -561,9 +561,6 @@ async def ai_config_test(request):
     if not aimod.config_valid(cfg):
         return web.json_response({"ok": False, "error": "请先配置 API 地址 / Key / 模型"})
     try:
-        if cfg["mode"] == "opencode":
-            out = await aimod.opencode_run("只回复两个字：连接成功", cfg.get("model"))
-            return web.json_response({"ok": True, "reply": out[:300]})
         reply = await aimod.chat_completion(
             cfg, [{"role": "user", "content": "只回复四个字：连接成功"}], timeout=30)
         return web.json_response({"ok": True, "reply": reply[:300]})
@@ -602,24 +599,6 @@ async def ai_models(request):
         return json_error("连接失败: %s" % e)
     except ValueError:
         return json_error("网关响应不是 JSON（确认地址以 /v1 结尾？）")
-
-
-async def ai_oc_models(request):
-    """List models from the local opencode CLI."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "opencode", "models",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
-        lines = [ln.strip() for ln in out.decode("utf-8", "replace").splitlines()]
-        models = sorted({ln for ln in lines
-                         if ln and not ln.startswith(("USAGE", "DESCRIPTION", "FLAGS", "-"))})
-        return web.json_response({"models": models[:500]})
-    except FileNotFoundError:
-        return json_error("未找到 opencode 命令")
-    except Exception as e:  # noqa: BLE001
-        return json_error(str(e))
 
 
 async def agent_exec(tab, cmd):
@@ -681,7 +660,7 @@ async def ai_ws(request):
         nonlocal stop_flag
         cfg = aimod.load_config()
         if not aimod.config_valid(cfg):
-            await send({"type": "error", "error": "AI 未配置：请在设置中填写 API 地址 / Key / 模型（或选择本地 opencode 模式）"})
+            await send({"type": "error", "error": "AI 未配置：请在设置中填写 API 地址 / Key / 模型"})
             await send({"type": "done"})
             return
 
@@ -700,15 +679,6 @@ async def ai_ws(request):
         history.append({"role": "user", "content": content})
 
         try:
-            if cfg["mode"] == "opencode":
-                await send({"type": "thinking"})
-                out = await aimod.opencode_run(
-                    user_text + ("\n\n终端最近输出：\n" + term_ctx[-3000:] if term_ctx else ""),
-                    cfg.get("model"))
-                history.append({"role": "assistant", "content": out})
-                await send({"type": "answer", "text": out or "(空响应)"})
-                return
-
             messages = [{"role": "system",
                          "content": aimod.AGENT_SYSTEM_PROMPT.format(
                              kind=tab.kind if tab else "none",
@@ -1041,7 +1011,6 @@ def make_app(port):
     app.router.add_post("/api/ai/config", ai_config_post)
     app.router.add_post("/api/ai/test", ai_config_test)
     app.router.add_post("/api/ai/models", ai_models)
-    app.router.add_get("/api/ai/oc-models", ai_oc_models)
 
     app.router.add_get("/api/tabs/{tid}/sftp/list", sftp_list)
     app.router.add_get("/api/tabs/{tid}/sftp/stat", sftp_stat)

@@ -894,7 +894,8 @@ const aiPanel = new (class AIPanel {
     $("#ai-stop").addEventListener("click", () => this._send({ action: "stop" }));
     this.sendBtn.addEventListener("click", () => this.send());
     this.input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.send(); }
+      /* Enter sends, Shift+Enter inserts a newline */
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); this.send(); }
     });
     this._initTerm();
   }
@@ -996,7 +997,7 @@ const aiPanel = new (class AIPanel {
   _empty() {
     this.msgs.innerHTML = "";
     const d = el("div", "ai-empty");
-    d.innerHTML = "描述任务，AI 会在当前会话中执行命令并汇报结果<br>例如：查看磁盘占用，找出最大的 3 个目录<br><br>使用前请在 ⚙ 设置 → AI 助手 中完成配置<br>（支持 OpenAI 兼容 API 或本地 opencode）";
+    d.innerHTML = "描述任务，AI 会在当前会话中执行命令并汇报结果<br>例如：查看磁盘占用，找出最大的 3 个目录<br><br>使用前请在 ⚙ 设置 → AI 助手 中完成配置<br>（支持 OpenAI 兼容 API）";
     this.msgs.append(d);
   }
   connect() {
@@ -1939,12 +1940,7 @@ function settingsModal() {
         </select></div>
 
       <div class="st-sub">AI 助手</div>
-      <div class="form-row"><label>模式</label>
-        <select class="ai-mode">
-          <option value="openai" ${aiCfg.mode !== "opencode" ? "selected" : ""}>OpenAI 兼容 API</option>
-          <option value="opencode" ${aiCfg.mode === "opencode" ? "selected" : ""}>本地 opencode</option>
-        </select></div>
-      <div class="ai-api-fields" ${aiCfg.mode === "opencode" ? 'style="display:none"' : ""}>
+      <div class="ai-api-fields">
         <div class="form-row"><label>API 地址</label><input class="ai-baseurl" spellcheck="false" value="${(aiCfg.base_url || "").replace(/"/g, "&quot;")}" placeholder="https://api.deepseek.com/v1"></div>
         <div class="form-row"><label>API Key</label><input type="password" class="ai-key" value="${(aiCfg.api_key || "").replace(/"/g, "&quot;")}" placeholder="sk-…" autocomplete="off"></div>
         <div class="form-row ai-model-row">
@@ -1952,15 +1948,6 @@ function settingsModal() {
           <div class="ai-model-box">
             <select class="ai-model"></select>
             <button type="button" class="icon-btn ai-fetch-models" title="从网关获取模型列表">⟳</button>
-          </div>
-        </div>
-      </div>
-      <div class="ai-oc-fields" ${aiCfg.mode !== "opencode" ? 'style="display:none"' : ""}>
-        <div class="form-row ai-model-row">
-          <label>模型(可选)</label>
-          <div class="ai-model-box">
-            <select class="ai-oc-model"></select>
-            <button type="button" class="icon-btn ai-fetch-oc" title="获取本地 opencode 模型">⟳</button>
           </div>
         </div>
       </div>
@@ -1977,13 +1964,6 @@ function settingsModal() {
 
   api("GET", "/api/ai/config").catch(() => ({ mode: "openai" })).then((aiCfg) => {
     const { backdrop, modal } = build(aiCfg || { mode: "openai" });
-    const syncFields = () => {
-      const oc = $(".ai-mode", modal).value === "opencode";
-      $(".ai-api-fields", modal).style.display = oc ? "none" : "";
-      $(".ai-oc-fields", modal).style.display = oc ? "" : "none";
-    };
-    $(".ai-mode", modal).addEventListener("change", () => { syncFields(); autoFetchModels(); });
-    syncFields();
 
     /* ---- model list auto-fetch ---- */
     const modelHint = $(".ai-test-hint", modal);
@@ -2025,7 +2005,6 @@ function settingsModal() {
       s.dataset.prev = s.value;
     };
     makeModelSelect(".ai-model", aiCfg.model);
-    makeModelSelect(".ai-oc-model", aiCfg.model);
     const fetchModels = async () => {
       const baseUrl = $(".ai-baseurl", modal).value.trim();
       const apiKey = $(".ai-key", modal).value.trim();
@@ -2041,30 +2020,17 @@ function settingsModal() {
         modelHint.style.color = "var(--danger)";
       }
     };
-    const fetchOcModels = async () => {
-      try {
-        const r = await api("GET", "/api/ai/oc-models");
-        fillModels(".ai-oc-model", r.models || [], false);
-      } catch (_) { /* opencode not installed */ }
-    };
-    const autoFetchModels = () => {
-      if ($(".ai-mode", modal).value === "opencode") fetchOcModels();
-      else fetchModels();
-    };
     $(".ai-fetch-models", modal).addEventListener("click", fetchModels);
-    $(".ai-fetch-oc", modal).addEventListener("click", fetchOcModels);
     const debouncedFetch = debounce(fetchModels, 900);
     $(".ai-baseurl", modal).addEventListener("input", debouncedFetch);
     $(".ai-key", modal).addEventListener("input", debouncedFetch);
-    autoFetchModels();
+    fetchModels();
 
     const collectAi = () => ({
-      mode: $(".ai-mode", modal).value,
+      mode: "openai",
       base_url: $(".ai-baseurl", modal).value.trim(),
       api_key: $(".ai-key", modal).value.trim(),
-      model: ($(".ai-mode", modal).value === "opencode"
-        ? $(".ai-oc-model", modal).value.trim()
-        : $(".ai-model", modal).value.trim()),
+      model: $(".ai-model", modal).value.trim(),
       confirm: $(".ai-confirm-cb", modal).checked,
     });
 

@@ -149,10 +149,6 @@ async def main():
         r = await s.post(base + "/api/ai/models",
                          json={"base_url": "http://127.0.0.1:1/v1", "api_key": "x"})
         check("ai models fetch (bad gw errors)", r.status == 400 and "error" in await r.json())
-        r = await s.get(base + "/api/ai/oc-models")
-        oc = await r.json()
-        check("ai oc models (local opencode)", r.status == 200 and len(oc.get("models", [])) > 0,
-              "%d models" % len(oc.get("models", [])))
 
         # 11. close tab
         r = await s.delete(base + "/api/tabs/%s" % tid)

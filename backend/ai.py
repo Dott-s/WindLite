@@ -1,5 +1,4 @@
-"""AI assistant backend: OpenAI-compatible API / local opencode runner."""
-import asyncio
+"""AI assistant backend: OpenAI-compatible API."""
 import json
 import re
 from pathlib import Path
@@ -10,7 +9,7 @@ DATA_DIR = Path.home() / ".windterm-lite"
 AI_CONFIG_FILE = DATA_DIR / "ai.json"
 
 DEFAULT_CONFIG = {
-    "mode": "openai",       # openai | opencode
+    "mode": "openai",       # kept for config compatibility
     "base_url": "https://api.openai.com/v1",
     "api_key": "",
     "model": "gpt-4o-mini",
@@ -52,8 +51,6 @@ def save_config(cfg):
 
 
 def config_valid(cfg):
-    if cfg.get("mode") == "opencode":
-        return True  # no key needed
     return bool(cfg.get("base_url") and cfg.get("api_key") and cfg.get("model"))
 
 
@@ -80,24 +77,6 @@ async def chat_completion(cfg, messages, timeout=120):
                 return data["choices"][0]["message"]["content"] or ""
             except (KeyError, IndexError, TypeError) as e:
                 raise RuntimeError("API 响应格式异常: %s" % e)
-
-
-# --------------------------------------------------------------------------
-# local opencode runner
-
-async def opencode_run(prompt, model=None, timeout=300):
-    cmd = ["opencode", "run"]
-    if model:
-        cmd += ["--model", model]
-    cmd += [prompt[:28000]]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        raise RuntimeError("opencode 执行超时")
-    return out.decode("utf-8", "replace").strip()
 
 
 # --------------------------------------------------------------------------
