@@ -80,6 +80,17 @@
             <button id="ai-close" title="关闭面板">×</button>
           </span>
         </div>
+        <div id="ai-term">
+          <div class="ai-term-head">
+            <span class="ai-term-title">🖥 AI 终端</span>
+            <span class="ai-head-actions">
+              <button id="ai-term-clear" title="清空 AI 终端">🗑</button>
+              <button id="ai-term-toggle" title="收起/展开 AI 终端">▾</button>
+            </span>
+          </div>
+          <div class="ai-term-log" id="ai-term-log"></div>
+        </div>
+        <div id="ai-split" title="上下拖动调整分区"></div>
         <div class="ai-msgs" id="ai-msgs"></div>
         <div class="ai-input">
           <textarea id="ai-text" rows="2" placeholder="描述任务，AI 将执行命令完成操作…&#10;Ctrl+Enter 发送"></textarea>
@@ -111,6 +122,7 @@
 <script src="/vendor/zmodem.js"></script>
 <script src="/vendor/marked.min.js"></script>
 <script src="/vendor/purify.min.js"></script>
+<script src="/vendor/ansi_up.min.js"></script>
 <script src="/js/app.js"></script>
 </body>
 </html>

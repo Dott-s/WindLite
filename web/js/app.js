@@ -878,12 +878,14 @@ const aiPanel = new (class AIPanel {
   constructor() {
     this.el = $("#ai-panel");
     this.msgs = $("#ai-msgs");
+    this.termLog = $("#ai-term-log");
     this.input = $("#ai-text");
     this.sendBtn = $("#ai-send");
     this.busy = false;
     this.ws = null;
     this._thinking = null;
     this._cmdMap = {};
+    this._ansiUp = window.AnsiUp ? new AnsiUp() : null;
     this._empty();
 
     $("#btn-ai").addEventListener("click", () => this.isVisible() ? this.hide() : this.show());
@@ -894,7 +896,62 @@ const aiPanel = new (class AIPanel {
     this.input.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); this.send(); }
     });
+    this._initTerm();
   }
+
+  /* ---- AI terminal area (top): command executions with ANSI colors ---- */
+  _initTerm() {
+    const term = $("#ai-term");
+    // persisted height / collapse state
+    const h = parseInt(localStorage.getItem("wl_ai_term_h") || "", 10);
+    if (h >= 60) term.style.height = h + "px";
+    if (localStorage.getItem("wl_ai_term_collapsed") === "1") {
+      this.el.classList.add("term-collapsed");
+      $("#ai-term-toggle").textContent = "▸";
+    }
+    $("#ai-term-clear").addEventListener("click", () => { this.termLog.innerHTML = ""; });
+    $("#ai-term-toggle").addEventListener("click", (e) => {
+      const collapsed = this.el.classList.toggle("term-collapsed");
+      e.target.textContent = collapsed ? "▸" : "▾";
+      localStorage.setItem("wl_ai_term_collapsed", collapsed ? "1" : "0");
+    });
+    // drag the splitter to resize the terminal area
+    const split = $("#ai-split");
+    let drag = null;
+    split.addEventListener("mousedown", (e) => {
+      drag = { y: e.clientY, h: term.offsetHeight };
+      split.classList.add("dragging");
+      e.preventDefault();
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!drag) return;
+      const nh = Math.max(60, Math.min(drag.h + (drag.y - e.clientY), this.el.offsetHeight - 200));
+      term.style.height = nh + "px";
+    });
+    window.addEventListener("mouseup", () => {
+      if (!drag) return;
+      drag = null;
+      split.classList.remove("dragging");
+      localStorage.setItem("wl_ai_term_h", String(term.offsetHeight));
+    });
+  }
+
+  _prompt() {
+    const t = typeof activeTab === "function" ? activeTab() : null;
+    return t && t.kind === "ssh" ? "$" : "PS>";
+  }
+
+  _ansi(text) {
+    const clean = (text || "").replace(/\r\n?/g, "\n");
+    if (this._ansiUp) {
+      try { return this._ansiUp.ansi_to_html(clean); } catch (_) { /* fall through */ }
+    }
+    const d = document.createElement("div");
+    d.textContent = clean;
+    return d.innerHTML;
+  }
+
+  termScroll() { this.termLog.scrollTop = this.termLog.scrollHeight; }
   isVisible() { return !this.el.classList.contains("hidden"); }
   show() {
     this.el.classList.remove("hidden");
@@ -998,23 +1055,17 @@ const aiPanel = new (class AIPanel {
 
   addCmd(id, command, explain) {
     this._removeThinking();
-    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
-    const box = el("div", "ai-cmd");
-    const head = el("div", "ai-cmd-head");
-    head.append(el("span", "", "⚙ 执行命令"));
-    const st = el("span", "ai-cmd-status", "运行中…");
-    head.append(st);
-    const body = el("div", "ai-cmd-body");
-    const pre = el("pre", "", command);
-    body.append(pre);
-    if (explain) body.append(el("div", "ai-cmd-desc", "💡 " + explain));
-    box.append(head, body);
-    head.addEventListener("click", () => {
-      body.style.display = body.style.display === "none" ? "" : "none";
-    });
-    this.msgs.append(box);
-    this.scroll();
-    this._cmdMap[id] = { box, st, pre, body };
+    const block = el("div", "term-block");
+    const cmdline = el("div", "term-cmdline");
+    cmdline.append(el("span", "term-prompt", this._prompt()));
+    cmdline.append(el("span", "term-cmd", command));
+    const st = el("span", "term-status", "运行中…");
+    cmdline.append(st);
+    block.append(cmdline);
+    if (explain) block.append(el("div", "term-explain", "💡 " + explain));
+    this.termLog.append(block);
+    this.termScroll();
+    this._cmdMap[id] = { block, st };
     return this._cmdMap[id];
   }
 
@@ -1030,26 +1081,23 @@ const aiPanel = new (class AIPanel {
         break;
       case "cmd_skip": {
         const c = this.addCmd(m.id, m.command, m.explain);
-        c.st.textContent = "已跳过（用户拒绝）";
-        c.box.style.opacity = ".6";
+        c.st.textContent = "已跳过";
+        c.block.classList.add("skip");
         break;
       }
       case "cmd_output": {
         const c = this._cmdMap[m.id];
         if (c) {
           c.st.textContent = m.code === 0 ? "✓ 退出码 0" : "✗ 退出码 " + m.code;
-          if (m.code !== 0) c.st.style.color = "var(--danger)";
+          c.block.classList.add(m.code === 0 ? "ok" : "err");
           if (m.output) {
-            let out = c.body.querySelector(".ai-cmd-out");
-            if (!out) {
-              out = el("pre", "ai-cmd-out");
-              c.body.append(out);
-            }
-            out.textContent = m.output;
+            const out = el("div", "term-out");
+            out.innerHTML = this._ansi(m.output);
+            c.block.append(out);
           } else {
-            c.body.append(el("div", "ai-cmd-desc", "（命令无输出）"));
+            c.block.append(el("div", "term-out dim", "（命令无输出）"));
           }
-          this.scroll();
+          this.termScroll();
         }
         break;
       }
