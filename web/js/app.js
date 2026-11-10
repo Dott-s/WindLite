@@ -490,7 +490,16 @@ class TermTab {
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type !== "keydown") return true;
       const ctrl = ev.ctrlKey && !ev.metaKey;
-      if (ctrl && ev.shiftKey && (ev.key === "C" || ev.key === "c")) { this.copySelection(); return false; }
+      if (ctrl && ev.shiftKey && (ev.key === "C" || ev.key === "c")) {
+        // block the browser's own Ctrl+Shift+C (DevTools inspect) where possible
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.copySelection();
+        return false;
+      }
+      /* PuTTY-style copy/paste keys - never claimed by the browser */
+      if (ev.ctrlKey && ev.key === "Insert") { ev.preventDefault(); this.copySelection(); return false; }
+      if (ev.shiftKey && !ev.ctrlKey && ev.key === "Insert") { ev.preventDefault(); this.paste(); return false; }
       if (ctrl && ev.shiftKey && (ev.key === "V" || ev.key === "v")) {
         // block the browser's native paste-as-plain-text: xterm's hidden
         // textarea also fires a paste event and would send it twice
