@@ -1053,8 +1053,21 @@ const aiPanel = new (class AIPanel {
     return m;
   }
 
+  /* command execution note in the chat area (the explain line lives here) */
+  addCmdNote(id, command, explain) {
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    const note = el("div", "ai-cmd-note");
+    note.append(el("div", "acn-cmd", "⚙ " + command));
+    if (explain) note.append(el("div", "acn-desc", "💡 " + explain));
+    this.msgs.append(note);
+    this.scroll();
+    return note;
+  }
+
   addCmd(id, command, explain) {
     this._removeThinking();
+    /* the AI terminal area stays pure like a real terminal: prompt,
+       command, output, exit code - explanations go to the chat area */
     const block = el("div", "term-block");
     const cmdline = el("div", "term-cmdline");
     cmdline.append(el("span", "term-prompt", this._prompt()));
@@ -1062,9 +1075,9 @@ const aiPanel = new (class AIPanel {
     const st = el("span", "term-status", "运行中…");
     cmdline.append(st);
     block.append(cmdline);
-    if (explain) block.append(el("div", "term-explain", "💡 " + explain));
     this.termLog.append(block);
     this.termScroll();
+    this.addCmdNote(id, command, explain);
     this._cmdMap[id] = { block, st };
     return this._cmdMap[id];
   }
