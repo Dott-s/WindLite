@@ -1600,6 +1600,17 @@ function renderTree() {
     groups.get(g).push(s);
   }
   const closed = new Set(JSON.parse(localStorage.getItem("windlite.closedGroups") || "[]"));
+  /* move a session into a group (persisted immediately) */
+  const moveToGroup = async (sid, target) => {
+    const sess = app.sessions.find((x) => x.id === sid);
+    if (!sess) return;
+    if ((sess.group || "默认") === target) return;
+    sess.group = target === "默认" ? "" : target;
+    try {
+      await api("POST", "/api/sessions", sess);
+      loadSessions();
+    } catch (e) { toast("移动会话失败: " + e.message, "error"); }
+  };
   for (const [g, items] of groups) {
     const gd = el("div", "tree-group" + (closed.has(g) ? " closed" : ""));
     const head = el("div", "tree-group-head");
@@ -1609,6 +1620,43 @@ function renderTree() {
       gd.classList.toggle("closed");
       if (gd.classList.contains("closed")) closed.add(g); else closed.delete(g);
       localStorage.setItem("windlite.closedGroups", JSON.stringify([...closed]));
+    });
+    /* group context menu: rename / add / delete */
+    head.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      showCtx(e.clientX, e.clientY, [
+        { label: "新建会话", action: () => sessionModal(null, null, g) },
+        { label: "重命名分组", action: async () => {
+          const nn = await promptModal("重命名分组", "新分组名", g);
+          if (!nn || nn === g) return;
+          for (const s of items) {
+            s.group = nn === "默认" ? "" : nn;
+            await api("POST", "/api/sessions", s).catch(() => { });
+          }
+          loadSessions();
+        } },
+        "-",
+        { label: `删除分组（含 ${items.length} 个会话）`, danger: true, action: async () => {
+          if (!(await confirmModal(`删除分组 <b>${g}</b> 及其中 ${items.length} 个会话？`))) return;
+          for (const s of items) await api("DELETE", "/api/sessions/" + s.id).catch(() => { });
+          loadSessions();
+        } },
+      ]);
+    });
+    /* drop target: drag sessions into this group */
+    gd.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      gd.classList.add("drag-over");
+    });
+    gd.addEventListener("dragleave", (e) => {
+      if (!gd.contains(e.relatedTarget)) gd.classList.remove("drag-over");
+    });
+    gd.addEventListener("drop", (e) => {
+      e.preventDefault();
+      gd.classList.remove("drag-over");
+      const sid = e.dataTransfer.getData("text/wl-sid") || e.dataTransfer.getData("text/plain");
+      if (sid) moveToGroup(sid, g);
     });
     gd.append(head);
     const list = el("div", "tree-items");
@@ -1623,6 +1671,14 @@ function renderTree() {
       const nm = el("div", "t-name", s.name);
       box.append(nm);
       it.append(box);
+      /* drag the session onto another group to move it */
+      it.draggable = true;
+      it.addEventListener("dragstart", (e) => {
+        if (e.dataTransfer) e.dataTransfer.setData("text/wl-sid", s.id);
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+        it.classList.add("dragging");
+      });
+      it.addEventListener("dragend", () => it.classList.remove("dragging"));
       it.addEventListener("dblclick", () => connectSession(s));
       it.addEventListener("contextmenu", (e) => {
         e.preventDefault();
@@ -1708,7 +1764,7 @@ function sshAuthPrompt(params, session) {
 }
 
 /* ---------- session add/edit modal ---------- */
-function sessionModal(editing, copyOf) {
+function sessionModal(editing, copyOf, presetGroup) {
   const s = editing || copyOf || {};
   const isEdit = !!editing;
   const { backdrop, modal } = openModal(`
@@ -1749,7 +1805,7 @@ function sessionModal(editing, copyOf) {
 
   /* prefill */
   $(".f-name", modal).value = isEdit || copyOf ? (s.name || "") : "";
-  $(".f-group", modal).value = s.group || "";
+  $(".f-group", modal).value = s.group || presetGroup || "";
   $(".f-kind", modal).value = s.kind || "ssh";
   $(".f-host", modal).value = s.host || "";
   $(".f-port", modal).value = s.port || 22;
