@@ -167,6 +167,7 @@ body {
 .sftp th:nth-child(3), .sftp td:nth-child(3),
 .sftp th:nth-child(4), .sftp td:nth-child(4) { display: none; }
 .sftp-head .sf-follow.on, .sftp-head .sf-zap.on { color: var(--accent); background: rgba(61, 139, 253, .12); }
+.sftp-head .sf-hidden.on { color: var(--accent); background: rgba(61, 139, 253, .12); }
 .sftp-head .sf-follow, .sftp-head .sf-zap { font-size: 12px; }
 .sftp-head { display: flex; gap: 4px; padding: 8px; border-bottom: 1px solid var(--border); align-items: center; }
 .sftp-path {

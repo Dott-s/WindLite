@@ -1107,6 +1107,7 @@ class SftpPanel {
     this.el.innerHTML = `
       <div class="sftp-head">
         <button class="icon-btn sf-follow" title="跟随终端目录">📍</button>
+        <button class="icon-btn sf-hidden" title="显示隐藏文件（以 . 开头）">👁</button>
         <button class="icon-btn sf-up" title="上级目录">↑</button>
         <input class="sftp-path" spellcheck="false" title="输入路径后回车">
         <button class="icon-btn sf-refresh" title="刷新">⟳</button>
@@ -1160,6 +1161,12 @@ class SftpPanel {
       this.setFollow(!this.follow);
       if (this.follow) this.pollCwd();
     });
+    $(".sf-hidden", this.el).addEventListener("click", () => {
+      this.showHidden = !this.showHidden;
+      localStorage.setItem("windlite.showHidden", this.showHidden ? "1" : "0");
+      this.updateHiddenBtn();
+      if (this._lastEntries) this.render(this._lastEntries);
+    });
     $(".sf-up", this.el).addEventListener("click", () => this.goUp());
     $(".sf-refresh", this.el).addEventListener("click", () => this.load(this.cwd || "."));
     $(".sf-mkdir", this.el).addEventListener("click", () => this.mkdir());
@@ -1168,6 +1175,8 @@ class SftpPanel {
       if (e.key === "Enter" && this.pathInput.value.trim()) this.load(this.pathInput.value.trim());
     });
     this.setFollow(true, true);
+    this.showHidden = localStorage.getItem("windlite.showHidden") === "1";
+    this.updateHiddenBtn();
 
     /* real-time tracking by default: probe the shell's real cwd via the
        backend every 2s (invisible side channel, no prompt, no injection) */
@@ -1297,6 +1306,14 @@ class SftpPanel {
 
   /* ---------- navigation ---------- */
 
+  updateHiddenBtn() {
+    const btn = $(".sf-hidden", this.el);
+    btn.classList.toggle("on", this.showHidden);
+    btn.title = this.showHidden
+      ? "隐藏文件：显示中（点击隐藏以 . 开头的文件）"
+      : "隐藏文件：已隐藏（点击显示以 . 开头的文件）";
+  }
+
   goUp() {
     if (!this.cwd || this.cwd === "/") return;
     const parent = this.cwd.replace(/\/+$/, "").replace(/\/[^/]+$/, "") || "/";
@@ -1320,6 +1337,11 @@ class SftpPanel {
   }
 
   render(entries) {
+    this._lastEntries = entries;
+    /* hidden-file filter (dotfiles), applied before the render cap */
+    if (!this.showHidden) {
+      entries = entries.filter((e) => !e.name.startsWith("."));
+    }
     this.tbody.innerHTML = "";
     this._entries = new Map(entries.map((x) => [x.name, x]));
     /* cap rendered rows: huge directories would otherwise create tens of
