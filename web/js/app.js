@@ -733,11 +733,19 @@ class TermTab {
   }
   copySelection() {
     const sel = this.term.getSelection();
-    if (sel) navigator.clipboard.writeText(sel).catch(() => { });
+    if (sel) {
+      navigator.clipboard.writeText(sel).catch(() => { });
+      toast(`已复制 ${sel.length} 字符`, "ok", 1600);
+    } else {
+      toast("未选中文字", "info", 1400);
+    }
   }
   paste() {
     navigator.clipboard.readText().then((t) => {
-      if (t && this._wsOpen()) this.ws.send(enc.encode(t));
+      if (t && this._wsOpen()) {
+        this.ws.send(enc.encode(t));
+        toast(`已粘贴 ${t.length} 字符`, "ok", 1600);
+      }
     }).catch(() => toast("无法读取剪贴板（需授权）", "error"));
   }
   close() {
