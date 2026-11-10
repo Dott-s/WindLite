@@ -2125,7 +2125,11 @@ window.addEventListener("keydown", (e) => {
 });
 
 function setSidebarCollapsed(collapsed) {
-  $("#sidebar").classList.toggle("collapsed", collapsed);
+  const sb = $("#sidebar");
+  sb.classList.toggle("collapsed", collapsed);
+  /* the sidebar width is drag-resizable, so hide the full custom width
+     (the CSS -248px fallback only matches the default width) */
+  sb.style.marginLeft = collapsed ? -sb.offsetWidth + "px" : "";
   $("#btn-expand").classList.toggle("shown", collapsed);
   localStorage.setItem("windlite.sidebarCollapsed", collapsed ? "1" : "");
   setTimeout(() => { const t = activeTab(); if (t) t.fit(); }, 200);
@@ -2184,6 +2188,48 @@ function wireUi() {
     if (e.key === "Enter") { e.shiftKey ? doSearch(true) : doSearch(false); }
     if (e.key === "Escape") toggleSearch(false);
   });
+
+  makeDragResizable({
+    handle: $("#sidebar-resize"),
+    get: () => $("#sidebar").offsetWidth,
+    set: (w) => { const sb = $("#sidebar"); sb.style.width = w + "px"; sb.style.minWidth = w + "px"; },
+    min: 180, max: () => Math.round(window.innerWidth * 0.45),
+    persistKey: "wl_sidebar_w",
+  });
+  makeDragResizable({
+    handle: $("#ai-panel-resize"),
+    get: () => $("#ai-panel").offsetWidth,
+    set: (w) => { const p = $("#ai-panel"); p.style.width = w + "px"; p.style.minWidth = w + "px"; },
+    min: 320, max: () => Math.round(window.innerWidth * 0.6),
+    persistKey: "wl_ai_panel_w",
+    invert: true,   /* panel sits right of the terminal: drag right = narrower */
+  });
+}
+
+/* horizontal drag-resize for panels (sidebar / AI panel) */
+function makeDragResizable(opts) {
+  const applySaved = parseInt(localStorage.getItem(opts.persistKey) || "", 10);
+  if (applySaved >= opts.min) opts.set(applySaved);
+  let drag = null;
+  opts.handle.addEventListener("mousedown", (e) => {
+    drag = { x: e.clientX, w: opts.get() };
+    opts.handle.classList.add("dragging");
+    document.body.style.userSelect = "none";
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    let delta = e.clientX - drag.x;
+    if (opts.invert) delta = -delta;
+    opts.set(Math.max(opts.min, Math.min(drag.w + delta, opts.max())));
+  });
+  window.addEventListener("mouseup", () => {
+    if (!drag) return;
+    drag = null;
+    opts.handle.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    localStorage.setItem(opts.persistKey, String(opts.get()));
+  });
 }
 
 /* ============================ init ============================ */
@@ -2228,7 +2274,9 @@ function dedupTabs() {
   document.body.classList.toggle("light", settings.theme === "light");
   wireUi();
   if (localStorage.getItem("windlite.sidebarCollapsed")) {
-    $("#sidebar").classList.add("collapsed");
+    const sb = $("#sidebar");
+    sb.classList.add("collapsed");
+    sb.style.marginLeft = -sb.offsetWidth + "px";  /* full custom width */
     $("#btn-expand").classList.add("shown");
   }
   keepAlive();
