@@ -1941,7 +1941,13 @@ function settingsModal() {
 
       <div class="st-sub">AI 助手</div>
       <div class="ai-api-fields">
-        <div class="form-row"><label>API 地址</label><input class="ai-baseurl" spellcheck="false" value="${(aiCfg.base_url || "").replace(/"/g, "&quot;")}" placeholder="https://api.deepseek.com/v1"></div>
+        <div class="form-row ai-ep-row">
+          <label>API 地址</label>
+          <div class="ai-ep-box">
+            <input class="ai-baseurl" spellcheck="false" value="${(aiCfg.base_url || "").replace(/"/g, "&quot;")}" placeholder="https://api.deepseek.com/v1">
+            <button type="button" class="icon-btn ai-ep-history" title="历史 API 地址">▾</button>
+          </div>
+        </div>
         <div class="form-row"><label>API Key</label><input type="password" class="ai-key" value="${(aiCfg.api_key || "").replace(/"/g, "&quot;")}" placeholder="sk-…" autocomplete="off"></div>
         <div class="form-row ai-model-row">
           <label>模型</label>
@@ -2035,6 +2041,70 @@ function settingsModal() {
       confirm: $(".ai-confirm-cb", modal).checked,
     });
 
+    /* ---- saved API endpoints: switch via the ▾ dropdown ---- */
+    const EP_KEY = "wl_ai_endpoints";
+    const epBox = $(".ai-ep-box", modal);
+    const epMenu = el("div", "ai-ep-menu hidden");
+    epBox.append(epMenu);
+    const loadEps = () => {
+      try {
+        const v = JSON.parse(localStorage.getItem(EP_KEY));
+        return Array.isArray(v) ? v : [];
+      } catch (_) { return []; }
+    };
+    const saveEps = (list) => localStorage.setItem(EP_KEY, JSON.stringify(list.slice(0, 10)));
+    const rememberEndpoint = (cfgNow) => {
+      if (!cfgNow.base_url || !cfgNow.api_key) return;
+      saveEps([{ base_url: cfgNow.base_url, api_key: cfgNow.api_key, model: cfgNow.model },
+               ...loadEps().filter((e) => e.base_url !== cfgNow.base_url)]);
+    };
+    const renderEps = () => {
+      epMenu.innerHTML = "";
+      const eps = loadEps();
+      if (!eps.length) {
+        epMenu.append(el("div", "ai-ep-empty", "暂无历史地址（保存配置后自动记录）"));
+        return;
+      }
+      for (const ep of eps) {
+        const item = el("div", "ai-ep-item");
+        const url = el("span", "ai-ep-url", ep.base_url);
+        url.title = ep.base_url;
+        item.append(url, el("span", "ai-ep-model", ep.model || ""));
+        const del = el("button", "ai-ep-del", "×");
+        del.title = "删除此历史记录";
+        del.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          saveEps(loadEps().filter((e) => e.base_url !== ep.base_url));
+          renderEps();
+        });
+        item.append(del);
+        item.addEventListener("click", () => {
+          $(".ai-baseurl", modal).value = ep.base_url;
+          $(".ai-key", modal).value = ep.api_key || "";
+          if (ep.model) {
+            const sel = $(".ai-model", modal);
+            if (![...sel.options].some((o) => o.value === ep.model))
+              sel.append(new Option(ep.model, ep.model));
+            sel.value = ep.model;
+            sel.dataset.prev = ep.model;
+          }
+          epMenu.classList.add("hidden");
+          fetchModels();
+        });
+        epMenu.append(item);
+      }
+    };
+    $(".ai-ep-history", modal).addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      renderEps();
+      epMenu.classList.toggle("hidden");
+    });
+    const closeEps = (ev) => {
+      if (!epMenu.isConnected) { document.removeEventListener("click", closeEps); return; }
+      if (!epBox.contains(ev.target)) epMenu.classList.add("hidden");
+    };
+    document.addEventListener("click", closeEps);
+
     $(".st-test", modal).addEventListener("click", async () => {
       const hint = $(".ai-test-hint", modal);
       hint.textContent = "测试中…";
@@ -2067,6 +2137,7 @@ function settingsModal() {
         } catch (_) { }
       }
       try { await api("POST", "/api/ai/config", collectAi()); } catch (e) { toast("AI 配置保存失败: " + e.message, "error"); }
+      try { rememberEndpoint(collectAi()); } catch (_) { /* history is best-effort */ }
       backdrop.remove();
       toast("设置已保存", "ok");
     });
