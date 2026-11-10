@@ -936,6 +936,35 @@ const aiPanel = new (class AIPanel {
       split.classList.remove("dragging");
       localStorage.setItem("wl_ai_term_h", String(term.offsetHeight));
     });
+    /* VSCode-style junction: diagonal drag adjusts both axes at once.
+       Right/down = panel narrower + AI terminal taller (each divider
+       simply follows the pointer along its own axis). */
+    const junction = $("#ai-junction");
+    let jdrag = null;
+    junction.addEventListener("mousedown", (e) => {
+      jdrag = { x: e.clientX, y: e.clientY, w: this.el.offsetWidth, h: term.offsetHeight };
+      junction.classList.add("dragging");
+      document.body.style.userSelect = "none";
+      e.preventDefault();
+      e.stopPropagation();  /* don't also start the plain split drag */
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!jdrag) return;
+      const dx = e.clientX - jdrag.x, dy = e.clientY - jdrag.y;
+      const nh = Math.max(60, Math.min(jdrag.h + dy, this.el.offsetHeight - 200));
+      term.style.height = nh + "px";
+      const nw = Math.max(320, Math.min(jdrag.w - dx, Math.round(window.innerWidth * 0.6)));
+      this.el.style.width = nw + "px";
+      this.el.style.minWidth = nw + "px";
+    });
+    window.addEventListener("mouseup", () => {
+      if (!jdrag) return;
+      jdrag = null;
+      junction.classList.remove("dragging");
+      document.body.style.userSelect = "";
+      localStorage.setItem("wl_ai_term_h", String(term.offsetHeight));
+      localStorage.setItem("wl_ai_panel_w", String(this.el.offsetWidth));
+    });
   }
 
   _prompt() {
