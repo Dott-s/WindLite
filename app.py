@@ -663,10 +663,13 @@ async def ai_ws(request):
         except Exception:  # noqa: BLE001
             pass
 
-    async def request_confirm(cid, command):
+    async def request_confirm(cid, command, explain=None):
         fut = asyncio.get_running_loop().create_future()
         pending_confirms[cid] = fut
-        await send({"type": "confirm", "id": cid, "command": command})
+        msg = {"type": "confirm", "id": cid, "command": command}
+        if explain:
+            msg["explain"] = explain
+        await send(msg)
         try:
             return await asyncio.wait_for(fut, 300)
         except asyncio.TimeoutError:
@@ -717,14 +720,14 @@ async def ai_ws(request):
                     break
                 await send({"type": "thinking"})
                 reply = await aimod.chat_completion(cfg, messages)
-                cmd = aimod.parse_command(reply)
+                cmd, explain = aimod.parse_command(reply)
                 if cmd is None:
                     history.append({"role": "assistant", "content": reply})
                     await send({"type": "answer", "text": reply or "(空响应)"})
                     break
 
                 if cfg.get("confirm", True):
-                    allowed = await request_confirm("c%d" % _step, cmd)
+                    allowed = await request_confirm("c%d" % _step, cmd, explain)
                     if stop_flag:
                         await send({"type": "answer", "text": "⏹ 已终止任务。"})
                         break
@@ -732,10 +735,14 @@ async def ai_ws(request):
                         messages.append({"role": "assistant", "content": reply})
                         messages.append({"role": "user",
                                          "content": "（用户拒绝执行该命令。请解释原因，或换一种方案；不需要命令时直接给出最终回答。）"})
-                        await send({"type": "cmd_skip", "id": "c%d" % _step, "command": cmd})
+                        await send({"type": "cmd_skip", "id": "c%d" % _step,
+                                    "command": cmd, "explain": explain or ""})
                         continue
 
-                await send({"type": "cmd", "id": "c%d" % _step, "command": cmd})
+                cmd_msg = {"type": "cmd", "id": "c%d" % _step, "command": cmd}
+                if explain:
+                    cmd_msg["explain"] = explain
+                await send(cmd_msg)
                 try:
                     output, code = await agent_exec(tab, cmd)
                     await send({"type": "cmd_output", "id": "c%d" % _step,

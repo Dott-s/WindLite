@@ -25,7 +25,8 @@ AGENT_SYSTEM_PROMPT = """你是一个终端运维助手，帮助用户管理远�
 
 规则：
 1. 当你需要执行命令来完成任务时，只回复一个 JSON 对象，不要包含任何其他文字：
-   {{"command": "要执行的命令"}}
+   {{"command": "要执行的命令", "explain": "用一句简体中文说明这条命令的作用"}}
+   explain 字段必填，让不懂命令的用户也能明白这条命令要做什么。
 2. 收到命令输出后，继续分析并决定下一步（同样只回复 JSON）。
 3. 任务完成、或不需要执行命令时，用简体中文给出最终回答（纯文本，可适度使用 markdown）。
 4. 危险操作（rm -rf、mkfs、dd、reboot、修改分区、kill 关键进程等）必须先说明风险并等待用户确认。
@@ -103,29 +104,39 @@ async def opencode_run(prompt, model=None, timeout=300):
 # command extraction from LLM reply
 
 def parse_command(reply):
-    """Return a command string if the reply is (only) a command instruction."""
+    """Return (command, explain) if the reply is (only) a command instruction.
+
+    explain is a one-line description of what the command does, provided by
+    the model; None when absent (older models / plain formats)."""
     t = (reply or "").strip()
     if not t:
-        return None
-    # strict: whole reply is JSON {"command": "..."}
+        return None, None
+
+    def _explain_from(j):
+        ex = j.get("explain") or j.get("description") or j.get("why")
+        return str(ex).strip() if ex else None
+
+    # strict: whole reply is JSON {"command": "...", "explain": "..."}
     try:
         j = json.loads(t)
         if isinstance(j, dict) and j.get("command"):
-            return str(j["command"]).strip()
+            return str(j["command"]).strip(), _explain_from(j)
     except ValueError:
         pass
     # fenced code block covering (almost) the whole reply
     m = re.search(r"^```[a-zA-Z]*\s*\n(.*?)\n```\s*$", t, re.S)
     if m:
-        return m.group(1).strip()
+        return m.group(1).strip(), None
     # "$ cmd" style
     if t.startswith("$ "):
-        return t[2:].strip()
+        return t[2:].strip(), None
     # JSON embedded after "command:" prefix
-    m = re.search(r'\{"command"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}', t)
-    if m and len(t) < 400:
-        return m.group(1).replace('\\"', '"').strip()
-    return None
+    m = re.search(r'\{"command"\s*:\s*"((?:[^"\\]|\\.)*)"(?:\s*,\s*"(?:explain|description)"\s*:\s*"((?:[^"\\]|\\.)*)")?\s*\}', t)
+    if m and len(t) < 500:
+        cmd = m.group(1).replace('\\"', '"').strip()
+        ex = m.group(2)
+        return cmd, (ex.replace('\\"', '"').strip() if ex else None)
+    return None, None
 
 
 def decode_bytes(b):

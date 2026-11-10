@@ -996,7 +996,7 @@ const aiPanel = new (class AIPanel {
     return m;
   }
 
-  addCmd(id, command) {
+  addCmd(id, command, explain) {
     this._removeThinking();
     if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
     const box = el("div", "ai-cmd");
@@ -1004,14 +1004,17 @@ const aiPanel = new (class AIPanel {
     head.append(el("span", "", "⚙ 执行命令"));
     const st = el("span", "ai-cmd-status", "运行中…");
     head.append(st);
+    const body = el("div", "ai-cmd-body");
     const pre = el("pre", "", command);
-    box.append(head, pre);
+    body.append(pre);
+    if (explain) body.append(el("div", "ai-cmd-desc", "💡 " + explain));
+    box.append(head, body);
     head.addEventListener("click", () => {
-      pre.style.display = pre.style.display === "none" ? "" : "none";
+      body.style.display = body.style.display === "none" ? "" : "none";
     });
     this.msgs.append(box);
     this.scroll();
-    this._cmdMap[id] = { box, st, pre };
+    this._cmdMap[id] = { box, st, pre, body };
     return this._cmdMap[id];
   }
 
@@ -1023,10 +1026,10 @@ const aiPanel = new (class AIPanel {
         this.addMsg("assistant", m.text);
         break;
       case "cmd":
-        this.addCmd(m.id, m.command);
+        this.addCmd(m.id, m.command, m.explain);
         break;
       case "cmd_skip": {
-        const c = this.addCmd(m.id, m.command);
+        const c = this.addCmd(m.id, m.command, m.explain);
         c.st.textContent = "已跳过（用户拒绝）";
         c.box.style.opacity = ".6";
         break;
@@ -1036,12 +1039,21 @@ const aiPanel = new (class AIPanel {
         if (c) {
           c.st.textContent = m.code === 0 ? "✓ 退出码 0" : "✗ 退出码 " + m.code;
           if (m.code !== 0) c.st.style.color = "var(--danger)";
-          if (m.output) c.pre.textContent += "\n──── 输出 ────\n" + m.output;
+          if (m.output) {
+            let out = c.body.querySelector(".ai-cmd-out");
+            if (!out) {
+              out = el("pre", "ai-cmd-out");
+              c.body.append(out);
+            }
+            out.textContent = m.output;
+          } else {
+            c.body.append(el("div", "ai-cmd-desc", "（命令无输出）"));
+          }
           this.scroll();
         }
         break;
       }
-      case "confirm": this.showConfirm(m.id, m.command); break;
+      case "confirm": this.showConfirm(m.id, m.command, m.explain); break;
       case "error": this.addMsg("error", m.error); break;
       case "done":
         this._removeThinking();
@@ -1055,13 +1067,14 @@ const aiPanel = new (class AIPanel {
     }
   }
 
-  showConfirm(id, command) {
+  showConfirm(id, command, explain) {
     this._removeThinking();
     if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
     const box = el("div", "ai-confirm");
     box.dataset.pending = "1";
     box.append(el("div", "", "AI 请求执行以下命令："));
     box.append(el("div", "cf-cmd", command));
+    if (explain) box.append(el("div", "ai-cmd-desc", "💡 " + explain));
     const btns = el("div", "cf-btns");
     const ok = el("button", "btn primary small", "执行");
     const no = el("button", "btn small", "跳过");
