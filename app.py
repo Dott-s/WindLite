@@ -219,7 +219,7 @@ def _sftp_list_sync(sftp, path):
 async def sftp_list(request, tab):
     path = request.query.get("path") or "."
     try:
-        result = await asyncio.to_thread(_sftp_list_sync, tab.sftp_client(), path)
+        result = await asyncio.to_thread(tab.sftp_call, _sftp_list_sync, path)
     except Exception as e:  # noqa: BLE001
         return json_error(e)
     return web.json_response(result)
@@ -237,7 +237,7 @@ async def sftp_stat(request, tab):
         return {"path": sftp.normalize(path),
                 "is_dir": stat.S_ISDIR(st.st_mode or 0)}
     try:
-        result = await asyncio.to_thread(_stat, tab.sftp_client())
+        result = await asyncio.to_thread(tab.sftp_call, _stat)
     except FileNotFoundError:
         return json_error("路径不存在: %s" % path)
     except Exception as e:  # noqa: BLE001
@@ -403,7 +403,8 @@ async def tab_monitor(request, tab):
 async def sftp_mkdir(request, tab):
     data = await body_json(request)
     try:
-        await asyncio.to_thread(tab.sftp_client().mkdir, data["path"])
+        await asyncio.to_thread(
+            tab.sftp_call, lambda s: s.mkdir(data["path"]))
     except Exception as e:  # noqa: BLE001
         return json_error(e)
     return web.json_response({"ok": True})
@@ -414,15 +415,13 @@ async def sftp_rm(request, tab):
     data = await body_json(request)
     path = data.get("path", "")
     try:
-        sftp = tab.sftp_client()
-
-        def _rm():
+        def _rm(sftp):
             try:
                 sftp.remove(path)
             except IOError:
                 _rmtree(sftp, path)
 
-        await asyncio.to_thread(_rm)
+        await asyncio.to_thread(tab.sftp_call, _rm)
     except Exception as e:  # noqa: BLE001
         return json_error(e)
     return web.json_response({"ok": True})
@@ -442,7 +441,8 @@ def _rmtree(sftp, path):
 async def sftp_rename(request, tab):
     data = await body_json(request)
     try:
-        await asyncio.to_thread(tab.sftp_client().rename, data["from"], data["to"])
+        await asyncio.to_thread(
+            tab.sftp_call, lambda s: s.rename(data["from"], data["to"]))
     except Exception as e:  # noqa: BLE001
         return json_error(e)
     return web.json_response({"ok": True})
@@ -453,7 +453,12 @@ async def sftp_upload(request, tab):
     dirpath = request.query.get("dir") or "."
     name = request.query.get("name") or "upload.bin"
     remote = dirpath.rstrip("/") + "/" + name
-    sftp = tab.sftp_client()
+    # dedicated SFTP channel: concurrent panel ops / other transfers on the
+    # shared client would corrupt paramiko's (not thread-safe) sequencing
+    try:
+        sftp = await asyncio.to_thread(tab.open_sftp_dedicated)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
 
     def open_remote():
         return sftp.open(remote, "wb")
@@ -461,6 +466,7 @@ async def sftp_upload(request, tab):
     try:
         f = await asyncio.to_thread(open_remote)
     except Exception as e:  # noqa: BLE001
+        await asyncio.to_thread(sftp.close)
         return json_error(e)
     total = 0
     t0 = time.time()
@@ -480,10 +486,14 @@ async def sftp_upload(request, tab):
             await asyncio.to_thread(f.close)
         except Exception:  # noqa: BLE001
             pass
+        try:
+            await asyncio.to_thread(sftp.close)
+        except Exception:  # noqa: BLE001
+            pass
     if aborted or (expected and total < expected):
         # client canceled mid-transfer: remove the partial remote file
         try:
-            await asyncio.to_thread(sftp.remove, remote)
+            await asyncio.to_thread(tab.sftp_call, lambda s: s.remove(remote))
         except Exception:  # noqa: BLE001
             pass
         return json_error("上传已取消", 499)
@@ -496,13 +506,19 @@ async def sftp_download(request, tab):
     path = request.query.get("path")
     if not path:
         return json_error("missing path")
-    sftp = tab.sftp_client()
+    # dedicated SFTP channel (see sftp_upload)
+    try:
+        sftp = await asyncio.to_thread(tab.open_sftp_dedicated)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
     try:
         st = await asyncio.to_thread(sftp.stat, path)
         if stat.S_ISDIR(st.st_mode or 0):
+            await asyncio.to_thread(sftp.close)
             return json_error("is a directory")
         f = await asyncio.to_thread(sftp.open, path, "rb")
     except Exception as e:  # noqa: BLE001
+        await asyncio.to_thread(sftp.close)
         return json_error(e, 404)
     resp = web.StreamResponse()
     resp.content_length = st.st_size
@@ -518,6 +534,11 @@ async def sftp_download(request, tab):
         await asyncio.to_thread(f.close)
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        try:
+            await asyncio.to_thread(sftp.close)
+        except Exception:  # noqa: BLE001
+            pass
     return resp
 
 

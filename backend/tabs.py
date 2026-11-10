@@ -79,6 +79,7 @@ class SshTab(BaseTab):
         self.client = None
         self.chan = None
         self._sftp = None
+        self._sftp_lock = threading.RLock()
 
     # blocking; run in a worker thread
     def connect(self):
@@ -145,9 +146,29 @@ class SshTab(BaseTab):
                 pass
 
     def sftp_client(self):
-        if self._sftp is None:
-            self._sftp = self.client.open_sftp()
-        return self._sftp
+        with self._sftp_lock:
+            if self._sftp is None:
+                self._sftp = self.client.open_sftp()
+            return self._sftp
+
+    def sftp_call(self, fn, *args, **kwargs):
+        """Run fn(sftp, *args, **kwargs) under a lock: paramiko's
+        SFTPClient is NOT thread-safe, so all operations on the shared
+        client must serialize."""
+        sftp = self.sftp_client()
+        with self._sftp_lock:
+            return fn(sftp, *args, **kwargs)
+
+    def open_sftp_dedicated(self):
+        """A private SFTP channel for bulk transfers; independent of the
+        shared client so concurrent transfers/panel ops cannot corrupt
+        each other's packet sequencing."""
+        sftp = self.client.open_sftp()
+        try:
+            sftp.get_channel().settimeout(120)
+        except Exception:  # noqa: BLE001
+            pass
+        return sftp
 
     def close(self):
         self.running = False
