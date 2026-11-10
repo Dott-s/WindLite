@@ -1994,11 +1994,12 @@ function settingsModal() {
       const cur = s.dataset.prev && s.dataset.prev !== MANUAL ? s.dataset.prev : "";
       s.innerHTML = "";
       const opts = models.slice();
-      if (cur && !opts.includes(cur)) opts.unshift(cur);
       if (!opts.length) {
         s.append(new Option("（待获取 / 手动输入）", "", true, true));
       } else {
-        let pick = cur || (autoPick ? opts[0] : "");
+        /* keep the previous selection only if the new gateway actually
+           offers it - never re-inject stale models from another API */
+        let pick = opts.includes(cur) ? cur : (autoPick ? opts[0] : "");
         for (const m of opts) s.append(new Option(m, m, false, m === pick));
       }
       s.append(new Option("✎ 手动输入…", MANUAL));
