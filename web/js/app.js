@@ -909,7 +909,11 @@ const aiPanel = new (class AIPanel {
     $("#ai-close").addEventListener("click", () => this.hide());
     $("#ai-clear").addEventListener("click", () => { this._send({ action: "clear" }); this._empty(); });
     $("#ai-stop").addEventListener("click", () => this._send({ action: "stop" }));
-    this.sendBtn.addEventListener("click", () => this.send());
+    this.sendBtn.addEventListener("click", () => {
+      /* while the AI is working the button doubles as the interrupt button */
+      if (this.busy) this._send({ action: "stop" });
+      else this.send();
+    });
     this.input.addEventListener("keydown", (e) => {
       /* Enter sends, Shift+Enter inserts a newline */
       if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); this.send(); }
@@ -1023,7 +1027,7 @@ const aiPanel = new (class AIPanel {
     this.ws.onmessage = (ev) => {
       try { this.onMessage(JSON.parse(ev.data)); } catch (_) { }
     };
-    this.ws.onclose = () => { this.ws = null; };
+    this.ws.onclose = () => { this.ws = null; if (this.busy) this.setBusy(false); };
     this.ws.onerror = () => { try { this.ws && this.ws.close(); } catch (_) { } };
   }
   _send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
@@ -1048,13 +1052,27 @@ const aiPanel = new (class AIPanel {
       const { tab_id, ctx } = this.termContext();
       this._send({ action: "chat", text, tab_id, term_context: ctx });
       this.input.value = "";
-      this.busy = true;
-      this.sendBtn.disabled = true;
+      this.setBusy(true);
       this.addMsg("user", text);
       this.showThinking();
     };
     if (this.ws && this.ws.readyState === 1) doSend();
     else this.ws.onopen = () => doSend();
+  }
+
+  /* the send button turns into a red interrupt button while the AI works */
+  setBusy(busy) {
+    this.busy = busy;
+    this.sendBtn.disabled = false;
+    if (busy) {
+      this.sendBtn.textContent = "⏹";
+      this.sendBtn.title = "打断 AI";
+      this.sendBtn.classList.add("stop");
+    } else {
+      this.sendBtn.textContent = "➤";
+      this.sendBtn.title = "发送";
+      this.sendBtn.classList.remove("stop");
+    }
   }
 
   showThinking() {
@@ -1168,7 +1186,7 @@ const aiPanel = new (class AIPanel {
       case "done":
         this._removeThinking();
         this.busy = false;
-        this.sendBtn.disabled = false;
+        this.setBusy(false);
         $$(".ai-confirm", this.msgs).forEach((b) => {
           if (b.dataset.pending === "1") b.remove();
         });

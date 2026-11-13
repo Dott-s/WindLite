@@ -3,25 +3,64 @@
 Run:  python app.py          (auto-opens an Edge app window)
       python app.py --browser   (open in default browser instead)
 """
+import os
+import sys
+import time
+
+# startup profiling: set WLITE_PROFILE=<file> to append "ms  event" lines
+_PROF_T0 = time.perf_counter()
+_PROF_FILE = os.environ.get("WLITE_PROFILE")
+
+
+def _prof(msg):
+    if not _PROF_FILE:
+        return
+    try:
+        with open(_PROF_FILE, "a", encoding="utf-8") as f:
+            f.write("%8.1f ms  %s\n" % ((time.perf_counter() - _PROF_T0) * 1000, msg))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_prof("os/sys/time imported")
+
+# Fast path (shortcut double-click while the server is running): open a tab
+# and exit before importing asyncio/aiohttp.  Saves ~1.3 s per launch.
+if __name__ == "__main__":
+    from backend.quickopen import quit_running, try_handoff
+
+    if "--quit" in sys.argv:
+        _prof("--quit: asking running instance to exit")
+        quit_running()
+        raise SystemExit(0)
+    if try_handoff(sys.argv,
+                   resident=("--resident" in sys.argv)
+                   or bool(os.environ.get("WLITE_RESIDENT"))):
+        raise SystemExit(0)
+    _prof("not running -> starting server")
+
 import asyncio
 import json
-import os
 import socket
 import stat
 import subprocess
-import sys
 import threading
-import time
-import webbrowser
 from pathlib import Path
+
+_prof("stdlib imports done")
 
 import aiohttp
 from aiohttp import web
+
+_prof("aiohttp imported")
 
 from backend.store import SessionStore
 from backend.tabs import TabManager
 from backend import ai as aimod
 from backend import tray
+from backend.quickopen import find_edge, open_url
+
+_prof("backend imported")
 
 # pythonw (no-console) has no std streams; guard before anything prints
 if sys.stdout is None:
@@ -29,9 +68,20 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")  # noqa: SIM115
 
-ROOT = Path(__file__).parent
+# frozen build: PyInstaller keeps web/ + assets/ in sys._MEIPASS, Nuitka
+# standalone puts them next to the exe
+if getattr(sys, "frozen", False):
+    ROOT = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+elif "__compiled__" in globals():
+    ROOT = Path(sys.executable).parent
+else:
+    ROOT = Path(__file__).parent
 WEB = ROOT / "web"
 STATE_FILE = Path.home() / ".windterm-lite" / "runtime.json"
+
+# resident mode (tray, started at logon): keep the server alive after the
+# window is closed so the next launch only has to open a browser tab.
+RESIDENT = ("--resident" in sys.argv) or bool(os.environ.get("WLITE_RESIDENT"))
 
 store = SessionStore()
 
@@ -727,6 +777,9 @@ async def ai_ws(request):
             else:
                 await send({"type": "answer", "text": "（达到最大步数限制，任务暂停。可以继续发送消息让它接着做。）"})
                 history.append({"role": "assistant", "content": "(达到步数上限)"})
+        except asyncio.CancelledError:
+            await send({"type": "answer", "text": "⏹ 已打断。"})
+            raise
         except Exception as e:  # noqa: BLE001
             await send({"type": "error", "error": str(e)})
         finally:
@@ -754,6 +807,11 @@ async def ai_ws(request):
                     fut.set_result(bool(req.get("allow")))
             elif action == "stop":
                 stop_flag = True
+                # cancel the in-flight agent task: aborts a running API
+                # request / command wait immediately instead of waiting
+                # for the current step to finish
+                if task and not task.done():
+                    task.cancel()
                 fut = pending_confirms.get(req.get("id"))
                 if fut and not fut.done():
                     fut.set_result(False)
@@ -831,6 +889,12 @@ def shutdown():
     os._exit(0)
 
 
+async def api_quit(request):
+    """Ask the server to exit (used by uninstall / upgrade / --quit)."""
+    asyncio.get_running_loop().call_later(0.05, shutdown)
+    return web.json_response({"ok": True})
+
+
 async def watchdog(app):
     start = time.time()
     idle_since = None
@@ -842,10 +906,10 @@ async def watchdog(app):
             idle_since = None
             continue
         # idle: trim working set so the tray app stays light in Task Manager
-        trim_memory()
         if idle_since is None:
+            trim_memory()
             idle_since = time.time()
-        elif time.time() - idle_since > 15 and time.time() - start > 30:
+        elif not RESIDENT and time.time() - idle_since > 15 and time.time() - start > 30:
             print("UI closed, exiting.")
             shutdown()
 
@@ -876,14 +940,20 @@ def try_port(preferred):
         return pick_port()
 
 
-def _http_ping(port):
-    try:
-        import urllib.request
-        with urllib.request.urlopen(
-                "http://127.0.0.1:%d/api/ping" % port, timeout=1.5) as r:
-            return b"windlite" in r.read()
-    except Exception:  # noqa: BLE001
-        return False
+def _http_ping(port, timeout=1.5):
+    """Cheap local probe (raw socket, no urllib import)."""
+    from backend.quickopen import ping
+    return ping(port, timeout)
+
+
+def wait_ready(port, timeout=20.0):
+    """Block until the local server answers /api/ping (poll every 25 ms)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _http_ping(port, timeout=0.3):
+            return True
+        time.sleep(0.025)
+    return False
 
 
 def detect_running():
@@ -896,34 +966,19 @@ def detect_running():
     return p if (p and _http_ping(p)) else 0
 
 
-def find_edge():
-    for cand in (
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ):
-        if Path(cand).exists():
-            return cand
-    return None
+def find_edge():  # backwards-compatible alias
+    from backend.quickopen import find_edge as _fe
+    return _fe()
 
 
 def open_window(url, prefer_app=False):
-    if os.environ.get("WLITE_NO_WINDOW"):
-        print("no-window mode:", url)
-        return
-    if prefer_app:
-        edge = find_edge()
-        if edge:
-            subprocess.Popen([
-                edge, "--app=%s" % url, "--window-size=1400,900",
-                "--user-data-dir=%s" % (Path.home() / ".windterm-lite" / "edge-profile"),
-            ])
-            return
-    webbrowser.open(url)
+    open_url(url, prefer_app)
 
 
 async def on_startup(app):
     app["tabs"].loop = asyncio.get_running_loop()
     asyncio.get_running_loop().create_task(watchdog(app))
+    _prof("on_startup")
 
     async def _trim_later():
         await asyncio.sleep(12)   # after browser page load settles
@@ -990,6 +1045,7 @@ def make_app(port):
     app.router.add_static("/vendor/", WEB / "vendor")
 
     app.router.add_get("/api/ping", lambda r: web.json_response({"app": "windlite"}))
+    app.router.add_post("/api/quit", api_quit)
     app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
     app.router.add_get("/favicon.ico", lambda r: web.FileResponse(ROOT / "assets" / "icon.ico"))
     app.router.add_get("/api/sessions", sessions_list)
@@ -1031,12 +1087,15 @@ async def on_cleanup(app):
 
 
 def main():
+    _prof("main() enter")
     # single instance: if WindLite is already running, just open a tab
     existing = detect_running()
+    _prof("detect_running -> %s" % existing)
     if existing:
         url = "http://127.0.0.1:%d" % existing
         print("WindLite already running at %s" % url)
-        open_window(url, prefer_app="--app" in sys.argv)
+        if not RESIDENT or "--open" in sys.argv:
+            open_window(url, prefer_app="--app" in sys.argv)
         return
     port = try_port(DEFAULT_PORT)
     use_app_window = "--app" in sys.argv   # default: open in the default browser
@@ -1046,14 +1105,34 @@ def main():
     url = "http://127.0.0.1:%d" % port
     print("WindLite running at %s" % url)
     _write_state(port)
-    tray.start(url, on_quit=shutdown)
+    _prof("make_app ready, state written")
+
+    def _tray_later():
+        # tray needs pystray + Pillow (slow imports): keep it off the
+        # critical path so the HTTP server is ready sooner
+        if os.environ.get("WLITE_NO_TRAY"):
+            return
+        try:
+            tray.start(url, on_quit=shutdown)
+        except Exception as e:  # noqa: BLE001
+            print("tray failed:", e)
+
+    threading.Thread(target=_tray_later, daemon=True).start()
 
     def _open():
-        time.sleep(0.5)
+        # resident (logon autostart) launches stay quiet unless --open
+        if RESIDENT and "--open" not in sys.argv:
+            return
+        # open as soon as the server answers instead of a fixed sleep
+        if not wait_ready(port):
+            print("server did not become ready in time")
+            return
+        _prof("server ready, opening window")
         try:
             open_window(url, prefer_app=use_app_window)
         except Exception as e:  # noqa: BLE001
             print("window open failed:", e)
+        _prof("window launch issued")
 
     threading.Thread(target=_open, daemon=True).start()
     web.run_app(app, host="127.0.0.1", port=port, print=None,

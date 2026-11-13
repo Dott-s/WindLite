@@ -464,6 +464,9 @@ body {
   width: 42px; cursor: pointer; font-size: 15px;
 }
 #ai-send:disabled { opacity: .45; cursor: default; }
+/* interrupt mode: the send button doubles as the stop button */
+#ai-send.stop { background: var(--danger); }
+#ai-send.stop:hover { filter: brightness(1.15); }
 .ai-empty { text-align: center; color: var(--fg-dim); font-size: 12px; padding: 30px 12px; line-height: 2; }
 
 /* ---------- statusbar ---------- */
