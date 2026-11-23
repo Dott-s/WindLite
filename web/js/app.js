@@ -128,29 +128,306 @@ function confirmModal(text) {
   });
 }
 
-/* in-browser preview of a remote text file (double-click in the SFTP list) */
-function showFilePreview(info) {
-  const { backdrop, modal } = openModal(`
-    <div class="modal-head"><span class="fp-title"><span class="fp-ico">📄</span><span class="fp-name"></span></span><button class="m-close">×</button></div>
+/* Text editor for a remote file (double-click in the SFTP list).
+
+   Read-only when the file was truncated (too big to load) or when no onSave
+   callback is given: then it behaves like the old preview. */
+function showFileEditor(info) {
+  const editable = typeof info.onSave === "function" && !info.truncated;
+  const backdrop = el("div", "modal-backdrop");
+  const modal = el("div", "modal file-editor");
+  modal.innerHTML = `
+    <div class="modal-head">
+      <span class="fp-title">
+        <span class="fp-ico">📄</span>
+        <span class="fp-name"></span>
+        <span class="fp-dirty" title="有未保存的修改" style="display:none">●</span>
+      </span>
+      <button class="m-close">×</button>
+    </div>
     <div class="modal-body fp-body">
       <div class="fp-meta"></div>
-      <pre class="fp-text"></pre>
+      <div class="fp-findbar" style="display:none">
+        <div class="fp-find-row">
+          <input class="fp-find-q" placeholder="查找" spellcheck="false">
+          <button class="btn fp-prev" title="上一个（Shift+Enter / Shift+F3）">↑</button>
+          <button class="btn fp-next" title="下一个（Enter / F3）">↓</button>
+          <label class="fp-casebox"><input type="checkbox" class="fp-case"><span>区分大小写</span></label>
+          <span class="fp-count"></span>
+          <button class="btn fp-find-x" title="关闭查找（Esc）">×</button>
+        </div>
+        <div class="fp-find-row fp-repl-row" style="display:none">
+          <input class="fp-repl-q" placeholder="替换为" spellcheck="false">
+          <button class="btn fp-replace-one">替换</button>
+          <button class="btn fp-replace-all">全部替换</button>
+        </div>
+      </div>
+      ${editable
+        ? '<textarea class="fp-edit" spellcheck="false" wrap="off"></textarea>'
+        : '<pre class="fp-text"></pre>'}
     </div>
     <div class="modal-foot">
-      <button class="btn fp-save">保存到本地</button>
-      <button class="btn primary fp-close">关闭</button>
-    </div>`);
-  modal.classList.add("file-preview");
-  $(".fp-name", modal).textContent = info.name || "";
-  const meta = $(".fp-meta", modal);
-  meta.append(el("span", "", fmtSize(info.size || 0)));
-  const nlines = (info.text || "").split("\n").length || 0;
-  meta.append(el("span", "", (info.truncated ? "预览 " : "") + nlines + " 行"));
-  if (info.truncated) meta.append(el("span", "fp-warn", "文件较大，仅预览开头部分"));
+      ${editable ? '<button class="btn fp-toggle">查找 / 替换</button>' : ""}
+      <button class="btn fp-local">保存到本地</button>
+      ${editable ? '<button class="btn primary fp-save">保存</button>' : ""}
+      <button class="btn fp-close">关闭</button>
+    </div>`;
+  backdrop.append(modal);
+  $("#modal-root").append(backdrop);
+
+  const pick = (sel) => $(sel, modal);
+  const ta = pick(".fp-edit");
+  const textEl = pick(".fp-text");
+  const meta = pick(".fp-meta");
+  const findBar = pick(".fp-findbar");
+  const replRow = pick(".fp-repl-row");
+  const q = pick(".fp-find-q");
+  const rep = pick(".fp-repl-q");
+  const caseBox = pick(".fp-case");
+  const countEl = pick(".fp-count");
+  const dirtyEl = pick(".fp-dirty");
+
+  const filename = info.name || "";
+  pick(".fp-name").textContent = filename;
+  const sizeEl = el("span", "", fmtSize(info.size || 0));
+  const linesEl = el("span", "", "");
+  const posEl = el("span", "", "");
+  meta.append(sizeEl);
+  meta.append(linesEl);
   if (info.encoding) meta.append(el("span", "", info.encoding));
-  $(".fp-text", modal).textContent = info.text || "";
-  $(".fp-save", modal).addEventListener("click", () => { try { info.save && info.save(); } catch (_) { } });
-  $(".fp-close", modal).addEventListener("click", () => backdrop.remove());
+  if (editable) meta.append(posEl);
+  if (info.truncated) meta.append(el("span", "fp-warn", "文件较大，仅预览开头部分（不可编辑）"));
+
+  let dirty = false;
+  const setDirty = (v) => {
+    dirty = v;
+    dirtyEl.style.display = v ? "" : "none";
+  };
+
+  const currentText = () => (ta ? ta.value : (info.text || ""));
+  const countLines = (s) => (s === "" ? 0 : s.split("\n").length);
+  const refreshLines = () => { linesEl.textContent = countLines(currentText()) + " 行"; };
+  const updatePos = () => {
+    if (!ta) return;
+    const upto = ta.value.slice(0, ta.selectionStart);
+    const line = upto.split("\n").length;
+    const col = upto.length - upto.lastIndexOf("\n");
+    posEl.textContent = "行 " + line + "，列 " + col;
+  };
+
+  if (ta) ta.value = info.text || "";
+  else textEl.textContent = info.text || "";
+  refreshLines();
+  if (ta) updatePos();
+
+  /* ---------------- find / replace ---------------- */
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const needle = () => (caseBox.checked ? q.value : q.value.toLowerCase());
+  const haystack = () => (caseBox.checked ? ta.value : ta.value.toLowerCase());
+  const allMatches = () => {
+    const n = needle();
+    if (!n) return [];
+    const h = haystack();
+    const out = [];
+    let i = 0;
+    for (;;) {
+      const k = h.indexOf(n, i);
+      if (k < 0) break;
+      out.push(k);
+      i = k + n.length;
+    }
+    return out;
+  };
+  const showCount = (idx, total) => {
+    if (!q.value) countEl.textContent = "";
+    else if (!total) countEl.textContent = "无结果";
+    else countEl.textContent = (idx + 1) + "/" + total;
+  };
+  const scrollToPos = (pos) => {
+    const cs = getComputedStyle(ta);
+    const lh = parseFloat(cs.lineHeight) || 19;
+    const before = ta.value.slice(0, pos);
+    const line = before.split("\n").length - 1;
+    const top = line * lh;
+    if (top < ta.scrollTop || top + lh > ta.scrollTop + ta.clientHeight) {
+      ta.scrollTop = Math.max(0, top - Math.floor(ta.clientHeight / 2));
+    }
+  };
+  /* select the next (dir > 0) or previous (dir < 0) match from `from` */
+  const findFrom = (from, dir) => {
+    if (!q.value) { countEl.textContent = ""; return false; }
+    const ms = allMatches();
+    if (!ms.length) { showCount(0, 0); return false; }
+    let idx;
+    if (dir > 0) {
+      idx = ms.findIndex((p) => p >= from);
+      if (idx < 0) idx = 0;
+    } else {
+      idx = -1;
+      for (let i = 0; i < ms.length; i++) if (ms[i] < from) idx = i;
+      if (idx < 0) idx = ms.length - 1;
+    }
+    const pos = ms[idx];
+    ta.focus();
+    ta.setSelectionRange(pos, pos + q.value.length);
+    scrollToPos(pos);
+    showCount(idx, ms.length);
+    updatePos();
+    return true;
+  };
+  const findNext = (dir) => {
+    if (findBar.style.display === "none") openFind(false);
+    if (!q.value) { q.focus(); return; }
+    findFrom(dir > 0 ? ta.selectionEnd : ta.selectionStart, dir);
+  };
+  const replaceRange = (start, end, text) => {
+    ta.focus();
+    ta.setSelectionRange(start, end);
+    let done = false;
+    try { done = document.execCommand("insertText", false, text); } catch (_) { done = false; }
+    if (!done) {
+      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+      ta.setSelectionRange(start + text.length, start + text.length);
+    }
+    setDirty(true);
+  };
+  const replaceOne = () => {
+    const n = q.value;
+    if (!n) return;
+    const cur = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    const same = caseBox.checked ? cur === n : cur.toLowerCase() === n.toLowerCase();
+    if (!same) { findNext(1); return; }
+    const start = ta.selectionStart;
+    replaceRange(start, ta.selectionEnd, rep.value);
+    findFrom(start + rep.value.length, 1);
+    refreshLines();
+  };
+  const replaceAll = () => {
+    const n = q.value;
+    if (!n) return;
+    const ms = allMatches();
+    if (!ms.length) { showCount(0, 0); return; }
+    ta.focus();
+    /* replacement via function so "$&"-style patterns stay literal */
+    const re = new RegExp(escapeRe(n), caseBox.checked ? "g" : "gi");
+    ta.value = ta.value.replace(re, () => rep.value);
+    ta.setSelectionRange(0, 0);
+    setDirty(true);
+    refreshLines();
+    countEl.textContent = "已替换 " + ms.length + " 处";
+    updatePos();
+  };
+
+  const openFind = (withReplace) => {
+    findBar.style.display = "";
+    replRow.style.display = withReplace ? "" : "none";
+    if (ta) {
+      const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+      if (!q.value && sel && sel.indexOf("\n") < 0 && sel.length < 200) q.value = sel;
+    }
+    if (withReplace) { rep.focus(); rep.select(); }
+    else { q.focus(); q.select(); }
+    if (q.value) {
+      const ms = allMatches();
+      if (ms.length) showCount(0, ms.length);
+      else countEl.textContent = "无结果";
+    }
+  };
+  const closeFind = () => {
+    findBar.style.display = "none";
+    countEl.textContent = "";
+    if (ta) ta.focus();
+  };
+
+  /* ---------------- save ---------------- */
+  const saveBtn = pick(".fp-save");
+  let saving = false;
+  const doSave = async () => {
+    if (!editable || saving) return;
+    saving = true;
+    saveBtn.disabled = true;
+    saveBtn.textContent = "保存中…";
+    try {
+      const r = await info.onSave(ta.value);
+      setDirty(false);
+      if (r && r.size != null) sizeEl.textContent = fmtSize(r.size);
+      toast("已保存 " + filename, "info", 2000);
+      if (typeof info.onSaved === "function") info.onSaved();
+    } catch (e) {
+      toast("保存失败: " + e.message, "error");
+    } finally {
+      saving = false;
+      saveBtn.disabled = false;
+      saveBtn.textContent = "保存";
+    }
+  };
+
+  /* ---------------- close ---------------- */
+  const tryClose = async () => {
+    if (dirty) {
+      const ok = await confirmModal("<b>" + escHtml(filename) + "</b> 有未保存的修改，确定关闭并丢弃？");
+      if (!ok) return;
+    }
+    backdrop.remove();
+  };
+  pick(".m-close").addEventListener("click", tryClose);
+  pick(".fp-close").addEventListener("click", tryClose);
+  backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) tryClose(); });
+  pick(".fp-local").addEventListener("click", () => {
+    if (typeof info.onDownload === "function") info.onDownload();
+  });
+
+  if (editable) {
+    ta.addEventListener("input", () => {
+      setDirty(true);
+      refreshLines();
+      if (findBar.style.display !== "none" && q.value && !allMatches().length) {
+        countEl.textContent = "无结果";
+      }
+    });
+    ta.addEventListener("keyup", updatePos);
+    ta.addEventListener("click", updatePos);
+    pick(".fp-toggle").addEventListener("click", () => {
+      if (findBar.style.display === "none") openFind(false);
+      else closeFind();
+    });
+    pick(".fp-save").addEventListener("click", doSave);
+    pick(".fp-prev").addEventListener("click", () => findNext(-1));
+    pick(".fp-next").addEventListener("click", () => findNext(1));
+    pick(".fp-find-x").addEventListener("click", closeFind);
+    pick(".fp-replace-one").addEventListener("click", replaceOne);
+    pick(".fp-replace-all").addEventListener("click", replaceAll);
+    q.addEventListener("input", () => {
+      const ms = allMatches();
+      if (!q.value) countEl.textContent = "";
+      else if (!ms.length) countEl.textContent = "无结果";
+      else findFrom(ms[0], 1);
+    });
+    q.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        findFrom(e.shiftKey ? ta.selectionStart : ta.selectionEnd, e.shiftKey ? -1 : 1);
+      } else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+    });
+    rep.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); replaceOne(); }
+      else if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+    });
+    modal.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const k = (e.key || "").toLowerCase();
+      if (mod && k === "s") { e.preventDefault(); e.stopPropagation(); doSave(); }
+      else if (mod && k === "f") { e.preventDefault(); e.stopPropagation(); openFind(false); }
+      else if (mod && k === "h") { e.preventDefault(); e.stopPropagation(); openFind(true); }
+      else if (e.key === "F3") { e.preventDefault(); e.stopPropagation(); findNext(e.shiftKey ? -1 : 1); }
+      else if (e.key === "Escape" && findBar.style.display !== "none") {
+        e.preventDefault(); e.stopPropagation(); closeFind();
+      }
+    }, true);
+    ta.focus();
+    ta.setSelectionRange(0, 0);
+  }
+
   return { backdrop, modal };
 }
 
@@ -1794,7 +2071,7 @@ class SftpPanel {
 
   fullPath(name) { return this.cwd.replace(/\/$/, "") + "/" + name; }
 
-  /* open a remote file in place: text files get an in-browser preview,
+  /* open a remote file in place: text files get an in-browser editor,
      anything that looks binary falls back to the normal save dialog */
   async openFile(ent) {
     const path = this.fullPath(ent.name);
@@ -1810,13 +2087,24 @@ class SftpPanel {
       this.download(ent.name);
       return;
     }
-    showFilePreview({
+    const encoding = r.encoding || "UTF-8";
+    /* textarea values always use LF; remember the file's own endings so the
+       save can put CRLF back */
+    const eol = (r.text || "").indexOf("\r\n") >= 0 ? "crlf" : "lf";
+    showFileEditor({
       name: r.name || ent.name,
       text: r.text || "",
       size: r.size || 0,
       truncated: !!r.truncated,
-      encoding: r.encoding || "",
-      save: () => this.download(ent.name),
+      encoding,
+      onSave: r.truncated ? null : async (text) => {
+        const out = await api("POST", `/api/tabs/${this.tab.id}/sftp/write`, {
+          path, text, encoding, eol,
+        });
+        this.refreshSoon();
+        return out;
+      },
+      onDownload: () => this.download(ent.name),
     });
   }
 

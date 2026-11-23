@@ -653,6 +653,43 @@ async def sftp_read(request, tab):
     })
 
 
+# only these codecs may be used when writing back an edited file
+WRITE_ENCODINGS = {"UTF-8": "utf-8", "GBK": "gbk", "ASCII": "ascii"}
+
+
+@_ssh_tab_or_error
+async def sftp_write(request, tab):
+    """Save edited text back to the remote file (the editor's save button)."""
+    data = await body_json(request)
+    path = data.get("path") or ""
+    if not path:
+        return json_error("missing path")
+    if not isinstance(data.get("text"), str):
+        return json_error("missing text")
+    enc = WRITE_ENCODINGS.get(str(data.get("encoding") or "UTF-8").upper())
+    if not enc:
+        return json_error("unsupported encoding")
+    try:
+        raw = data["text"].encode(enc)
+    except UnicodeEncodeError as e:
+        return json_error("内容含有该编码无法表示的字符（%s）" % e)
+    eol = data.get("eol")            # keep the file's original line endings
+    if eol == "crlf":
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+    def _write(sftp):
+        with sftp.open(path, "wb") as f:
+            f.write(raw)
+        return sftp.stat(path)
+
+    try:
+        st = await asyncio.to_thread(tab.sftp_call, _write)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    return web.json_response({"ok": True, "size": st.st_size,
+                              "mtime": st.st_mtime})
+
+
 # --------------------------------------------------------------------------
 # API: AI assistant
 
@@ -1139,6 +1176,7 @@ def make_app(port):
     app.router.add_post("/api/tabs/{tid}/sftp/upload", sftp_upload)
     app.router.add_get("/api/tabs/{tid}/sftp/download", sftp_download)
     app.router.add_get("/api/tabs/{tid}/sftp/read", sftp_read)
+    app.router.add_post("/api/tabs/{tid}/sftp/write", sftp_write)
     return app
 
 
