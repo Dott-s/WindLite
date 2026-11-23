@@ -63,8 +63,17 @@ function Run-Nuitka([string]$outLog, [string]$errLog) {
         "--file-version=1.0.0", "--product-version=1.0.0",
         "--file-description=WindLite", "app.py"
     )
-    $p = Start-Process -FilePath $script:Python -ArgumentList $argsList -NoNewWindow -PassThru `
-        -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    # Start-Process loses ExitCode when it does the redirection itself (and with
+    # -NoNewWindow), so let a tiny .cmd wrapper redirect inside the child and
+    # keep the process handle here for the exit code.
+    $bat = Join-Path $env:TEMP "windlite_nuitka_run.cmd"
+    $quotedArgs = ($argsList | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } }) -join " "
+    Set-Content -Path $bat -Encoding ASCII -Value @(
+        "@echo off",
+        ('"{0}" {1} 1>"{2}" 2>"{3}"' -f $script:Python, $quotedArgs, $outLog, $errLog)
+    )
+    Remove-Item $outLog, $errLog -ErrorAction SilentlyContinue
+    $p = Start-Process -FilePath $bat -PassThru -WindowStyle Hidden
     while ($true) {
         Start-Sleep -Milliseconds 400
         $p.Refresh()
@@ -88,11 +97,21 @@ function Run-Nuitka([string]$outLog, [string]$errLog) {
     }
     Show-Bar 1 1 ("done in {0:N0}s" -f ((Get-Date) - $start).TotalSeconds)
     Write-Host ""
-    if ($p.ExitCode -ne 0) {
-        Write-Host "`nNuitka failed (exit $($p.ExitCode)). Last output lines:" -ForegroundColor Red
+    $p.WaitForExit()
+    $code = $p.ExitCode
+    Remove-Item $bat -ErrorAction SilentlyContinue
+    $built = Join-Path $root "build\nuitka\app.dist\WindLite.exe"
+    if ($null -eq $code) {
+        # some hosts do not expose the exit code at all: trust the artifact
+        $fresh = (Test-Path $built) -and ((Get-Item $built).LastWriteTime -ge $start)
+        if ($fresh) { return }
+        $code = "unknown"
+    }
+    if ($code -ne 0) {
+        Write-Host "`nNuitka failed (exit $code). Last output lines:" -ForegroundColor Red
         if (Test-Path $outLog) { Get-Content $outLog -Tail 60 | Write-Host }
         if (Test-Path $errLog) { Get-Content $errLog -Tail 30 | Write-Host }
-        throw "Nuitka failed (exit $($p.ExitCode))"
+        throw "Nuitka failed (exit $code)"
     }
 }
 
