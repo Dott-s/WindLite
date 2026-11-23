@@ -1416,14 +1416,14 @@ class SftpPanel {
         <button class="icon-btn sf-dlsel" title="下载所选" style="display:none">⤓</button>
         <button class="icon-btn sf-rmsel" title="删除所选" style="display:none">🗑</button>
       </div>
-      <div class="sftp-list">
-        <table><thead><tr><th class="col-check"><input type="checkbox" class="sf-all" title="全选 / 取消全选（Ctrl/Shift 点击行也可多选）"></th><th>名称</th><th>大小</th><th>权限</th><th>修改时间</th></tr></thead>
+      <div class="sftp-list" tabindex="0">
+        <table><thead><tr><th>名称</th><th>大小</th><th>权限</th><th>修改时间</th></tr></thead>
         <tbody></tbody></table>
       </div>
       <div class="sftp-status">未连接</div>
       <input type="file" class="sf-files" multiple style="display:none">`;
     this.tbody = $("tbody", this.el);
-    this.allCb = $(".sf-all", this.el);
+    this.listEl = $(".sftp-list", this.el);
     this._entries = new Map();
 
     /* names of the rows currently rendered, in display order (the render cap
@@ -1435,18 +1435,15 @@ class SftpPanel {
 
     /* event delegation: 3 listeners for the whole table instead of 3 per row.
        Selection follows the usual file-manager rules: plain click = single,
-       Ctrl/Cmd = toggle, Shift = range from the anchor, checkbox = toggle. */
+       Ctrl/Cmd = add or remove one, Shift = range from the last clicked row. */
     this.tbody.addEventListener("click", (e) => {
       const tr = e.target.closest("tr.row");
       if (!tr) return;
       const name = tr.dataset.name;
       if (!name || !this._entries.has(name)) return;   /* ".." / info rows */
-      const viaCb = !!e.target.closest(".sf-cb");
+      this.listEl.focus({ preventScroll: true });
 
-      if (viaCb) {
-        if (this.sel.has(name)) this.sel.delete(name); else this.sel.add(name);
-        this._anchor = name;
-      } else if (e.shiftKey && this._anchor && this._anchor !== name) {
+      if (e.shiftKey && this._anchor && this._anchor !== name) {
         const names = rowNames();
         const a = names.indexOf(this._anchor);
         const b = names.indexOf(name);
@@ -1467,11 +1464,8 @@ class SftpPanel {
         this._anchor = name;
       }
       this._updateSelUI();
-      /* keep native checkbox state from fighting the click handler */
-      if (viaCb) e.preventDefault();
     });
     this.tbody.addEventListener("dblclick", (e) => {
-      if (e.target.closest(".sf-cb")) return;
       const tr = e.target.closest("tr.row");
       if (!tr) return;
       if (tr.dataset.name === "..") { this.goUp(); return; }
@@ -1510,12 +1504,24 @@ class SftpPanel {
         ]);
       }
     });
-    this.allCb.addEventListener("click", () => {
-      const names = rowNames();
-      if (this.allCb.checked) names.forEach((n) => this.sel.add(n));
-      else this.sel.clear();
-      this._anchor = names[names.length - 1] || null;
-      this._updateSelUI();
+    /* no checkboxes: Ctrl+A selects every rendered row, Esc clears, Delete
+       deletes the selection (the usual single-item confirm dialog guards it) */
+    this.listEl.addEventListener("keydown", (e) => {
+      if (e.key === "a" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const names = rowNames();
+        names.forEach((n) => this.sel.add(n));
+        this._anchor = names[names.length - 1] || this._anchor;
+        this._updateSelUI();
+      } else if (e.key === "Escape") {
+        if (!this.sel.size) return;
+        e.preventDefault();
+        this.sel.clear();
+        this._updateSelUI();
+      } else if (e.key === "Delete" && this.sel.size) {
+        e.preventDefault();
+        this.removeSelected();
+      }
     });
 
     this.pathInput = $(".sftp-path", this.el);
@@ -1736,7 +1742,7 @@ class SftpPanel {
       tr.dataset.name = "..";
       tr.dataset.dir = "1";
       const td = el("td");
-      td.colSpan = 5;
+      td.colSpan = 4;
       const f = el("span", "f-name");
       f.append(el("span", "", "📁"));
       f.append(el("span", "f-nm", ".."));
@@ -1748,13 +1754,6 @@ class SftpPanel {
       const tr = el("tr", "row");
       tr.dataset.name = ent.name;
       tr.dataset.dir = ent.is_dir ? "1" : "";
-      const tdCb = el("td", "col-check");
-      const cb = el("input");
-      cb.type = "checkbox";
-      cb.className = "sf-cb";
-      cb.checked = this.sel.has(ent.name);
-      tdCb.append(cb);
-      tr.append(tdCb);
       const tdName = el("td");
       const f = el("span", "f-name");
       f.append(el("span", "", ent.is_dir ? "📁" : "📄"));
@@ -1769,7 +1768,7 @@ class SftpPanel {
     if (entries.length > MAX) {
       const tr = el("tr", "row");
       const td = el("td", "col-more");
-      td.colSpan = 5;
+      td.colSpan = 4;
       td.textContent = `已显示前 ${MAX} 项（共 ${entries.length} 项），其余未渲染以节省内存`;
       tr.append(td);
       frag.append(tr);
@@ -1778,22 +1777,13 @@ class SftpPanel {
     this._updateSelUI();
   }
 
-  /* sync row highlight, checkboxes, header select-all state and the status
-     bar with this.sel */
+  /* sync row highlight and the status bar with this.sel */
   _updateSelUI() {
-    let selCount = 0, rendered = 0;
     for (const tr of $$("tr.row", this.tbody)) {
       const n = tr.dataset.name;
       if (!n || !this._entries.has(n)) { tr.classList.remove("sel"); continue; }
-      const on = this.sel.has(n);
-      rendered++;
-      if (on) selCount++;
-      tr.classList.toggle("sel", on);
-      const cb = tr.querySelector(".sf-cb");
-      if (cb) cb.checked = on;
+      tr.classList.toggle("sel", this.sel.has(n));
     }
-    this.allCb.checked = rendered > 0 && selCount === rendered;
-    this.allCb.indeterminate = selCount > 0 && selCount < rendered;
     const n = this.sel.size;
     this.selDlBtn.style.display = n ? "" : "none";
     this.selRmBtn.style.display = n ? "" : "none";

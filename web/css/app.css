@@ -180,9 +180,9 @@ body {
   background: var(--bg2);
 }
 .sftp.hidden { display: none; }
-/* narrow sidebar: keep only 名称/大小 columns (col 1 = checkbox) */
-.sftp th:nth-child(4), .sftp td:nth-child(4),
-.sftp th:nth-child(5), .sftp td:nth-child(5) { display: none; }
+/* narrow sidebar: keep only 名称/大小 columns */
+.sftp th:nth-child(3), .sftp td:nth-child(3),
+.sftp th:nth-child(4), .sftp td:nth-child(4) { display: none; }
 .sftp-head .sf-follow.on, .sftp-head .sf-zap.on { color: var(--accent); background: rgba(61, 139, 253, .12); }
 .sftp-head .sf-hidden.on { color: var(--accent); background: rgba(61, 139, 253, .12); }
 .sftp-head .sf-follow, .sftp-head .sf-zap { font-size: 12px; }
@@ -199,11 +199,8 @@ body {
   position: sticky; top: 0; background: var(--bg2); border-bottom: 1px solid var(--border);
 }
 .sftp td { padding: 4px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
-.sftp th.col-check, .sftp td.col-check { width: 26px; padding: 4px 0 4px 8px; }
-.sftp input[type="checkbox"] {
-  width: 13px; height: 13px; padding: 0; margin: 0; border: none; background: none;
-  accent-color: var(--accent); cursor: pointer; vertical-align: middle;
-}
+.sftp-list:focus { outline: none; }
+.sftp-list:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .sftp tr.row { cursor: pointer; }
 .sftp tr.row:hover { background: var(--hover); }
 .sftp tr.row.sel { background: rgba(61, 139, 253, .18); }
