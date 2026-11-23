@@ -592,6 +592,67 @@ async def sftp_download(request, tab):
     return resp
 
 
+PREVIEW_MAX = 2 * 1024 * 1024          # default cap for in-browser preview
+PREVIEW_HARD_MAX = 8 * 1024 * 1024     # upper bound a client may ask for
+
+
+def _looks_binary(data):
+    """Cheap text/binary sniff: NUL byte, or not decodable as utf-8/gbk."""
+    if b"\x00" in data:
+        return True
+    for enc in ("utf-8", "gbk"):
+        try:
+            data.decode(enc)
+            return False
+        except UnicodeDecodeError:
+            continue
+    return True
+
+
+@_ssh_tab_or_error
+async def sftp_read(request, tab):
+    """Read a remote file for an in-browser preview.
+
+    Text files are returned as JSON so the SFTP panel can show them on
+    double-click without a save dialog; binaries are flagged (`binary`) so the
+    UI falls back to a normal download."""
+    path = request.query.get("path")
+    if not path:
+        return json_error("missing path")
+    try:
+        limit = int(request.query.get("max") or PREVIEW_MAX)
+    except ValueError:
+        limit = PREVIEW_MAX
+    limit = max(1, min(limit, PREVIEW_HARD_MAX))
+
+    def _read(sftp):
+        st = sftp.stat(path)
+        if stat.S_ISDIR(st.st_mode or 0):
+            raise IsADirectoryError("is a directory")
+        with sftp.open(path, "rb") as f:
+            return st.st_size, f.read(limit)
+
+    try:
+        size, data = await asyncio.to_thread(tab.sftp_call, _read)
+    except Exception as e:  # noqa: BLE001
+        return json_error(e)
+    name = path.rsplit("/", 1)[-1]
+    if _looks_binary(data):
+        return web.json_response({"ok": True, "name": name, "size": size,
+                                  "binary": True, "text": ""})
+    try:
+        text = data.decode("utf-8")
+        enc = "UTF-8"
+    except UnicodeDecodeError:
+        text = data.decode("gbk", "replace")
+        enc = "GBK"
+    return web.json_response({
+        "ok": True, "name": name, "size": size,
+        "truncated": size > len(data), "binary": False,
+        "text": text, "encoding": enc,
+    })
+
+
 # --------------------------------------------------------------------------
 # API: AI assistant
 
@@ -1077,6 +1138,7 @@ def make_app(port):
     app.router.add_post("/api/tabs/{tid}/sftp/rename", sftp_rename)
     app.router.add_post("/api/tabs/{tid}/sftp/upload", sftp_upload)
     app.router.add_get("/api/tabs/{tid}/sftp/download", sftp_download)
+    app.router.add_get("/api/tabs/{tid}/sftp/read", sftp_read)
     return app
 
 

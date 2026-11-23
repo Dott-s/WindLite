@@ -27,6 +27,13 @@ function el(tag, cls, text) {
   return e;
 }
 
+/* escape user-controlled text that goes into innerHTML (file names etc.) */
+function escHtml(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
 function fmtSize(n) {
   if (n == null) return "";
   if (n < 1024) return n + " B";
@@ -119,6 +126,32 @@ function confirmModal(text) {
     $(".cf-yes", modal).addEventListener("click", () => { backdrop.remove(); resolve(true); });
     $(".cf-no", modal).addEventListener("click", () => { backdrop.remove(); resolve(false); });
   });
+}
+
+/* in-browser preview of a remote text file (double-click in the SFTP list) */
+function showFilePreview(info) {
+  const { backdrop, modal } = openModal(`
+    <div class="modal-head"><span class="fp-title"><span class="fp-ico">📄</span><span class="fp-name"></span></span><button class="m-close">×</button></div>
+    <div class="modal-body fp-body">
+      <div class="fp-meta"></div>
+      <pre class="fp-text"></pre>
+    </div>
+    <div class="modal-foot">
+      <button class="btn fp-save">保存到本地</button>
+      <button class="btn primary fp-close">关闭</button>
+    </div>`);
+  modal.classList.add("file-preview");
+  $(".fp-name", modal).textContent = info.name || "";
+  const meta = $(".fp-meta", modal);
+  meta.append(el("span", "", fmtSize(info.size || 0)));
+  const nlines = (info.text || "").split("\n").length || 0;
+  meta.append(el("span", "", (info.truncated ? "预览 " : "") + nlines + " 行"));
+  if (info.truncated) meta.append(el("span", "fp-warn", "文件较大，仅预览开头部分"));
+  if (info.encoding) meta.append(el("span", "", info.encoding));
+  $(".fp-text", modal).textContent = info.text || "";
+  $(".fp-save", modal).addEventListener("click", () => { try { info.save && info.save(); } catch (_) { } });
+  $(".fp-close", modal).addEventListener("click", () => backdrop.remove());
+  return { backdrop, modal };
 }
 
 /* ---------- context menu ---------- */
@@ -1364,7 +1397,9 @@ class SftpPanel {
   constructor(tab) {
     this.tab = tab;
     this.cwd = "";
-    this.selName = null;
+    this.sel = new Set();    /* multi-selection: entry names in this.cwd */
+    this._anchor = null;     /* shift-range anchor */
+    this._status = "未连接";
     this.follow = true;      /* auto-follow the terminal cwd */
     this.home = null;
     this._lastChecked = null;
@@ -1378,45 +1413,109 @@ class SftpPanel {
         <button class="icon-btn sf-refresh" title="刷新">⟳</button>
         <button class="icon-btn sf-mkdir" title="新建文件夹">＋</button>
         <button class="icon-btn sf-upload" title="上传文件">⬆</button>
+        <button class="icon-btn sf-dlsel" title="下载所选" style="display:none">⤓</button>
+        <button class="icon-btn sf-rmsel" title="删除所选" style="display:none">🗑</button>
       </div>
       <div class="sftp-list">
-        <table><thead><tr><th>名称</th><th>大小</th><th>权限</th><th>修改时间</th></tr></thead>
+        <table><thead><tr><th class="col-check"><input type="checkbox" class="sf-all" title="全选 / 取消全选（Ctrl/Shift 点击行也可多选）"></th><th>名称</th><th>大小</th><th>权限</th><th>修改时间</th></tr></thead>
         <tbody></tbody></table>
       </div>
       <div class="sftp-status">未连接</div>
       <input type="file" class="sf-files" multiple style="display:none">`;
     this.tbody = $("tbody", this.el);
+    this.allCb = $(".sf-all", this.el);
     this._entries = new Map();
 
-    /* event delegation: 3 listeners for the whole table instead of 3 per row */
+    /* names of the rows currently rendered, in display order (the render cap
+       and hidden-file filter both apply here) */
+    const rowNames = () =>
+      $$("tr.row", this.tbody)
+        .map((r) => r.dataset.name)
+        .filter((n) => n && this._entries.has(n));
+
+    /* event delegation: 3 listeners for the whole table instead of 3 per row.
+       Selection follows the usual file-manager rules: plain click = single,
+       Ctrl/Cmd = toggle, Shift = range from the anchor, checkbox = toggle. */
     this.tbody.addEventListener("click", (e) => {
       const tr = e.target.closest("tr.row");
       if (!tr) return;
-      $$(".row", this.tbody).forEach((r) => r.classList.remove("sel"));
-      tr.classList.add("sel");
-      this.selName = tr.dataset.name;
+      const name = tr.dataset.name;
+      if (!name || !this._entries.has(name)) return;   /* ".." / info rows */
+      const viaCb = !!e.target.closest(".sf-cb");
+
+      if (viaCb) {
+        if (this.sel.has(name)) this.sel.delete(name); else this.sel.add(name);
+        this._anchor = name;
+      } else if (e.shiftKey && this._anchor && this._anchor !== name) {
+        const names = rowNames();
+        const a = names.indexOf(this._anchor);
+        const b = names.indexOf(name);
+        if (a >= 0 && b >= 0) {
+          if (!(e.ctrlKey || e.metaKey)) this.sel.clear();
+          const lo = Math.min(a, b), hi = Math.max(a, b);
+          for (let i = lo; i <= hi; i++) this.sel.add(names[i]);
+        } else {
+          this.sel.clear();
+          this.sel.add(name);
+        }
+      } else if (e.ctrlKey || e.metaKey) {
+        if (this.sel.has(name)) this.sel.delete(name); else this.sel.add(name);
+        this._anchor = name;
+      } else {
+        this.sel.clear();
+        this.sel.add(name);
+        this._anchor = name;
+      }
+      this._updateSelUI();
+      /* keep native checkbox state from fighting the click handler */
+      if (viaCb) e.preventDefault();
     });
     this.tbody.addEventListener("dblclick", (e) => {
+      if (e.target.closest(".sf-cb")) return;
       const tr = e.target.closest("tr.row");
       if (!tr) return;
       if (tr.dataset.name === "..") { this.goUp(); return; }
       const ent = this._entries.get(tr.dataset.name);
       if (!ent) return;
       if (ent.is_dir) this.load(this.cwd.replace(/\/$/, "") + "/" + ent.name);
-      else this.download(ent.name);
+      else this.openFile(ent);
     });
     this.tbody.addEventListener("contextmenu", (e) => {
       const tr = e.target.closest("tr.row");
       if (!tr) return;
       e.preventDefault();
-      if (!tr.classList.contains("sel")) tr.click();
-      const ent = this._entries.get(tr.dataset.name);
-      if (!ent) return;
-      showCtx(e.clientX, e.clientY, [
-        { label: "下载", action: () => this.download(ent.name) },
-        { label: "重命名", action: () => this.rename(ent.name) },
-        { label: "删除", danger: true, action: () => this.remove(ent.name, ent.is_dir) },
-      ]);
+      const name = tr.dataset.name;
+      if (!name || !this._entries.has(name)) return;
+      /* right-clicking outside the selection selects just that row */
+      if (!this.sel.has(name)) {
+        this.sel.clear();
+        this.sel.add(name);
+        this._anchor = name;
+        this._updateSelUI();
+      }
+      const n = this.sel.size;
+      if (n === 1) {
+        const ent = this._entries.get(name);
+        showCtx(e.clientX, e.clientY, [
+          { label: "打开", action: () => (ent.is_dir ? this.load(this.fullPath(ent.name)) : this.openFile(ent)) },
+          { label: "下载", action: () => this.download(ent.name) },
+          { label: "重命名", action: () => this.rename(ent.name) },
+          { label: "删除", danger: true, action: () => this.remove(ent.name, ent.is_dir) },
+        ]);
+      } else {
+        showCtx(e.clientX, e.clientY, [
+          { label: `下载 ${n} 项`, action: () => this.downloadSelected() },
+          { label: `删除 ${n} 项`, danger: true, action: () => this.removeSelected() },
+          { label: "取消选择", action: () => { this.sel.clear(); this._updateSelUI(); } },
+        ]);
+      }
+    });
+    this.allCb.addEventListener("click", () => {
+      const names = rowNames();
+      if (this.allCb.checked) names.forEach((n) => this.sel.add(n));
+      else this.sel.clear();
+      this._anchor = names[names.length - 1] || null;
+      this._updateSelUI();
     });
 
     this.pathInput = $(".sftp-path", this.el);
@@ -1436,6 +1535,10 @@ class SftpPanel {
     $(".sf-refresh", this.el).addEventListener("click", () => this.load(this.cwd || "."));
     $(".sf-mkdir", this.el).addEventListener("click", () => this.mkdir());
     $(".sf-upload", this.el).addEventListener("click", () => this.pickUpload());
+    this.selDlBtn = $(".sf-dlsel", this.el);
+    this.selRmBtn = $(".sf-rmsel", this.el);
+    this.selDlBtn.addEventListener("click", () => this.downloadSelected());
+    this.selRmBtn.addEventListener("click", () => this.removeSelected());
     this.pathInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && this.pathInput.value.trim()) this.load(this.pathInput.value.trim());
     });
@@ -1472,7 +1575,15 @@ class SftpPanel {
   hide() { this.el.classList.add("hidden"); }
   isVisible() { return !this.el.classList.contains("hidden"); }
 
-  setStatus(s) { this.statusEl.textContent = s; }
+  setStatus(s) { this._status = s; this.refreshStatus(); }
+
+  /* status bar shows the pending selection count on top of the current state */
+  refreshStatus() {
+    const n = this.sel.size;
+    this.statusEl.textContent = n > 0
+      ? `已选 ${n} 项 · ${this._status || ""}`
+      : (this._status || "");
+  }
 
   /* ---------- follow terminal cwd ---------- */
 
@@ -1590,6 +1701,7 @@ class SftpPanel {
     this.setStatus("加载中…");
     try {
       const r = await api("GET", `/api/tabs/${this.tab.id}/sftp/list?path=${encodeURIComponent(path)}`);
+      if (r.cwd !== this.cwd) { this.sel.clear(); this._anchor = null; }
       this.cwd = r.cwd;
       this.pathInput.value = r.cwd;
       this.render(r.entries);
@@ -1609,6 +1721,10 @@ class SftpPanel {
     }
     this.tbody.innerHTML = "";
     this._entries = new Map(entries.map((x) => [x.name, x]));
+    /* drop selections of entries that vanished (deleted by someone else,
+       hidden-file toggle, navigation) */
+    this.sel = new Set([...this.sel].filter((n) => this._entries.has(n)));
+    if (this._anchor && !this._entries.has(this._anchor)) this._anchor = null;
     /* cap rendered rows: huge directories would otherwise create tens of
        thousands of DOM nodes and listeners (browser memory) */
     const MAX = 800;
@@ -1620,7 +1736,7 @@ class SftpPanel {
       tr.dataset.name = "..";
       tr.dataset.dir = "1";
       const td = el("td");
-      td.colSpan = 4;
+      td.colSpan = 5;
       const f = el("span", "f-name");
       f.append(el("span", "", "📁"));
       f.append(el("span", "f-nm", ".."));
@@ -1632,6 +1748,13 @@ class SftpPanel {
       const tr = el("tr", "row");
       tr.dataset.name = ent.name;
       tr.dataset.dir = ent.is_dir ? "1" : "";
+      const tdCb = el("td", "col-check");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.className = "sf-cb";
+      cb.checked = this.sel.has(ent.name);
+      tdCb.append(cb);
+      tr.append(tdCb);
       const tdName = el("td");
       const f = el("span", "f-name");
       f.append(el("span", "", ent.is_dir ? "📁" : "📄"));
@@ -1646,15 +1769,66 @@ class SftpPanel {
     if (entries.length > MAX) {
       const tr = el("tr", "row");
       const td = el("td", "col-more");
-      td.colSpan = 4;
+      td.colSpan = 5;
       td.textContent = `已显示前 ${MAX} 项（共 ${entries.length} 项），其余未渲染以节省内存`;
       tr.append(td);
       frag.append(tr);
     }
     this.tbody.append(frag);
+    this._updateSelUI();
+  }
+
+  /* sync row highlight, checkboxes, header select-all state and the status
+     bar with this.sel */
+  _updateSelUI() {
+    let selCount = 0, rendered = 0;
+    for (const tr of $$("tr.row", this.tbody)) {
+      const n = tr.dataset.name;
+      if (!n || !this._entries.has(n)) { tr.classList.remove("sel"); continue; }
+      const on = this.sel.has(n);
+      rendered++;
+      if (on) selCount++;
+      tr.classList.toggle("sel", on);
+      const cb = tr.querySelector(".sf-cb");
+      if (cb) cb.checked = on;
+    }
+    this.allCb.checked = rendered > 0 && selCount === rendered;
+    this.allCb.indeterminate = selCount > 0 && selCount < rendered;
+    const n = this.sel.size;
+    this.selDlBtn.style.display = n ? "" : "none";
+    this.selRmBtn.style.display = n ? "" : "none";
+    this.selDlBtn.title = `下载所选（${n} 项，目录会被跳过）`;
+    this.selRmBtn.title = `删除所选（${n} 项）`;
+    this.refreshStatus();
   }
 
   fullPath(name) { return this.cwd.replace(/\/$/, "") + "/" + name; }
+
+  /* open a remote file in place: text files get an in-browser preview,
+     anything that looks binary falls back to the normal save dialog */
+  async openFile(ent) {
+    const path = this.fullPath(ent.name);
+    let r;
+    try {
+      r = await api("GET", `/api/tabs/${this.tab.id}/sftp/read?path=${encodeURIComponent(path)}`);
+    } catch (e) {
+      toast("打开失败: " + e.message, "error");
+      return;
+    }
+    if (!r || r.binary) {
+      toast("二进制文件，开始下载", "info", 2000);
+      this.download(ent.name);
+      return;
+    }
+    showFilePreview({
+      name: r.name || ent.name,
+      text: r.text || "",
+      size: r.size || 0,
+      truncated: !!r.truncated,
+      encoding: r.encoding || "",
+      save: () => this.download(ent.name),
+    });
+  }
 
   async download(name) {
     const path = this.fullPath(name);
@@ -1668,6 +1842,71 @@ class SftpPanel {
       }
     }
     transfers.download(this.tab, name, path, handle);
+  }
+
+  /* batch download: pick one target folder, then queue every selected file
+     into it. Directories are skipped (no recursive download yet). */
+  async downloadSelected() {
+    const names = [...this.sel].filter((n) => this._entries.has(n));
+    const files = names.map((n) => this._entries.get(n)).filter((e) => !e.is_dir);
+    const skipped = names.length - files.length;
+    if (!files.length) {
+      toast("所选项目中没有文件（暂不支持批量下载目录）", "error");
+      return;
+    }
+    let dirHandle = null;
+    if (window.showDirectoryPicker) {
+      try {
+        dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+      } catch (e) {
+        if (e && e.name === "AbortError") return;   /* user closed the picker */
+        dirHandle = null;
+      }
+    }
+    if (!dirHandle && files.length > 1) {
+      /* without the folder picker each file would pop its own save dialog */
+      if (!(await confirmModal(`浏览器不支持选择文件夹，将逐个弹出 <b>${files.length}</b> 个保存对话框，继续？`))) return;
+    }
+    for (const ent of files) {
+      let handle = null;
+      if (dirHandle) {
+        try { handle = await dirHandle.getFileHandle(ent.name, { create: true }); } catch (_) { handle = null; }
+      }
+      transfers.download(this.tab, ent.name, this.fullPath(ent.name), handle);
+    }
+    const msg = `已加入下载队列: ${files.length} 个文件` + (skipped ? `，跳过 ${skipped} 个目录` : "");
+    this.setStatus(msg);
+    toast(msg, "info");
+  }
+
+  /* batch delete: one API call per entry, then report how many failed */
+  async removeSelected() {
+    const names = [...this.sel].filter((n) => this._entries.has(n));
+    if (!names.length) return;
+    const dirs = names.filter((n) => this._entries.get(n).is_dir).length;
+    const shown = names.slice(0, 20).map((n) => `<div>${escHtml(n)}</div>`).join("");
+    const more = names.length > 20 ? `<div>… 共 ${names.length} 项</div>` : "";
+    const msg = `删除所选 <b>${names.length}</b> 项？` +
+      (dirs ? `（含 ${dirs} 个目录，递归删除）` : "") +
+      `<div class="del-list">${shown}${more}</div>`;
+    if (!(await confirmModal(msg))) return;
+
+    let failed = 0, firstErr = "";
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i];
+      this.setStatus(`正在删除 ${i + 1}/${names.length}…`);
+      try {
+        await api("POST", `/api/tabs/${this.tab.id}/sftp/rm`, { path: this.fullPath(n) });
+        this.sel.delete(n);
+      } catch (e) {
+        failed++;
+        if (!firstErr) firstErr = e.message;
+      }
+    }
+    this._updateSelUI();
+    if (failed) toast(`删除失败 ${failed} 项${firstErr ? "：" + firstErr : ""}`, "error");
+    else toast(`已删除 ${names.length} 项`, "info");
+    await this.load(this.cwd, false);
   }
 
   pickUpload() { $(".sf-files", this.el).click(); }
