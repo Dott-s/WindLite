@@ -608,6 +608,7 @@ class TermTab {
     this.chip = el("div", "tab-chip");
     this.chip.title = this.title;
     this.chip.append(el("span", "t-ico", this.kindIcon()));
+    this.chip.append(el("span", "t-ai", "🤖"));
     this.chip.append(el("span", "t-title", this.title));
     const x = el("span", "t-close", "×");
     x.addEventListener("click", (e) => { e.stopPropagation(); this.close(); });
@@ -615,6 +616,7 @@ class TermTab {
     this.chip.addEventListener("click", () => this.activate());
     this.chip.addEventListener("mousedown", (e) => { if (e.button === 1) { e.preventDefault(); this.close(); } });
     $("#tabs").append(this.chip);
+    try { aiPanel._refreshTabSelect(); } catch (_) { /* aiPanel not ready yet */ }
 
     this.connectWs();
     this.fit();
@@ -686,6 +688,7 @@ class TermTab {
     try { await api("DELETE", `/api/tabs/${this.id}`); } catch (_) { }
     try {
       const info = await api("POST", "/api/connect", Object.assign({ cols: this.cols, rows: this.rows }, this.params));
+      const oldId = this.id;
       this.id = info.id;
       this.title = info.title;
       this.status = info.status;
@@ -693,6 +696,10 @@ class TermTab {
       $(".t-title", this.chip).textContent = this.title;
       this.chip.title = this.title;
       if (this.sftp) this.sftp.cwd = "";
+      try {
+        if (aiPanel.targetId === oldId) aiPanel.targetId = this.id;
+        aiPanel._refreshTabSelect();
+      } catch (_) { }
       this.connectWs();
     } catch (e) {
       toast("重连失败: " + e.message, "error");
@@ -759,6 +766,10 @@ class TermTab {
     if (this.sftp) { this.sftp.dispose(); this.sftp.el.remove(); }
     this.chip.remove();
     app.tabs.delete(this.id);
+    try {
+      if (aiPanel.targetId === this.id) aiPanel.targetId = null;
+      aiPanel._refreshTabSelect();
+    } catch (_) { /* aiPanel not ready */ }
     if (app.activeId === this.id) {
       const rest = Array.from(app.tabs.values());
       if (rest.length) rest[rest.length - 1].activate();
@@ -898,12 +909,25 @@ const aiPanel = new (class AIPanel {
     this.termLog = $("#ai-term-log");
     this.input = $("#ai-text");
     this.sendBtn = $("#ai-send");
+    this.tabSelect = $("#ai-tab-select");
     this.busy = false;
     this.ws = null;
     this._thinking = null;
     this._cmdMap = {};
+    this.targetId = null;   /* null = follow the active tab */
     this._ansiUp = window.AnsiUp ? new AnsiUp() : null;
     this._empty();
+
+    this.tabSelect.addEventListener("change", () => {
+      this.targetId = this.tabSelect.value ? Number(this.tabSelect.value) : null;
+      this._markTarget();
+      const t = this._targetTab();
+      if (this.targetId != null && t) {
+        this.addSys(`🎯 AI 命令将在「${t.title}」中执行`);
+      } else {
+        this.addSys("🎯 AI 命令将跟随当前激活的终端");
+      }
+    });
 
     $("#btn-ai").addEventListener("click", () => this.isVisible() ? this.hide() : this.show());
     $("#ai-close").addEventListener("click", () => this.hide());
@@ -990,8 +1014,51 @@ const aiPanel = new (class AIPanel {
   }
 
   _prompt() {
-    const t = typeof activeTab === "function" ? activeTab() : null;
+    const t = this._targetTab();
     return t && t.kind === "ssh" ? "$" : "PS>";
+  }
+
+  /* the tab the AI runs commands in: the explicitly selected one,
+     otherwise whatever tab is currently active */
+  _targetTab() {
+    const t = this.targetId != null ? app.tabs.get(this.targetId) : null;
+    return t || (typeof activeTab === "function" ? activeTab() : null);
+  }
+
+  /* rebuild the terminal picker from the open tabs */
+  _refreshTabSelect() {
+    const sel = this.tabSelect;
+    if (!sel) return;
+    if (this.targetId != null && !app.tabs.has(this.targetId)) this.targetId = null;
+    sel.innerHTML = "";
+    const follow = new Option("跟随当前标签", "");
+    sel.append(follow);
+    let i = 0;
+    for (const t of app.tabs.values()) {
+      i++;
+      const o = new Option(`${i}. ${t.title}`, String(t.id));
+      o.title = t.title;
+      sel.append(o);
+    }
+    sel.value = this.targetId != null ? String(this.targetId) : "";
+    this._markTarget();
+  }
+
+  /* put a small 🤖 marker on the chip of the AI target tab */
+  _markTarget() {
+    for (const t of app.tabs.values()) {
+      if (t.chip) t.chip.classList.toggle("ai-target", t.id === this.targetId);
+    }
+  }
+
+  addSys(text) {
+    this._removeThinking();
+    if (this.msgs.querySelector(".ai-empty")) this.msgs.innerHTML = "";
+    const m = el("div", "ai-msg sys");
+    m.textContent = text;
+    this.msgs.append(m);
+    this.scroll();
+    return m;
   }
 
   _ansi(text) {
@@ -1008,6 +1075,7 @@ const aiPanel = new (class AIPanel {
   isVisible() { return !this.el.classList.contains("hidden"); }
   show() {
     this.el.classList.remove("hidden");
+    this._refreshTabSelect();
     this.connect();
     setTimeout(() => this.input.focus(), 60);
   }
@@ -1018,7 +1086,7 @@ const aiPanel = new (class AIPanel {
   _empty() {
     this.msgs.innerHTML = "";
     const d = el("div", "ai-empty");
-    d.innerHTML = "描述任务，AI 会在当前会话中执行命令并汇报结果<br>例如：查看磁盘占用，找出最大的 3 个目录<br><br>使用前请在 ⚙ 设置 → AI 助手 中完成配置<br>（支持 OpenAI 兼容 API）";
+    d.innerHTML = "描述任务，AI 会在所选终端中执行命令并汇报结果<br>例如：查看磁盘占用，找出最大的 3 个目录<br><br>上方下拉框可选择目标终端（默认跟随当前标签），<br>也可在输入框发送 <code>/use</code> 查看终端列表并用 <code>/use 2</code> 切换<br><br>使用前请在 ⚙ 设置 → AI 助手 中完成配置<br>（支持 OpenAI 兼容 API）";
     this.msgs.append(d);
   }
   connect() {
@@ -1033,7 +1101,7 @@ const aiPanel = new (class AIPanel {
   _send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); }
 
   termContext() {
-    const t = activeTab();
+    const t = this._targetTab();
     if (!t || !t.term) return { tab_id: null, ctx: "" };
     const buf = t.term.buffer.active;
     const lines = [];
@@ -1044,9 +1112,42 @@ const aiPanel = new (class AIPanel {
     return { tab_id: t.id, ctx: lines.join("\n").trim().slice(-6000) };
   }
 
+  /* handle local slash commands such as /use 2 to pick the target tab */
+  _handleSlash(text) {
+    const m = text.match(/^\/(?:use|target|tab)(?:\s+(.*))?$/i);
+    if (!m) return false;
+    const arg = (m[1] || "").trim();
+    const tabs = Array.from(app.tabs.values());
+    const usage = () => {
+      const list = tabs.map((t, i) => `${i + 1}. ${t.title}`).join("\n");
+      this.addSys(`可用终端：\n${list || "（暂无打开的终端）"}\n\n用法：/use <编号|名称>   /use 0（或 /use follow）恢复跟随当前标签`);
+    };
+    if (!arg) { usage(); return true; }
+    if (/^(0|follow|auto|跟随)$/i.test(arg)) {
+      this.targetId = null;
+      this._refreshTabSelect();
+      this.addSys("🎯 AI 命令将跟随当前激活的终端");
+      return true;
+    }
+    let hit = null;
+    if (/^\d+$/.test(arg)) hit = tabs[Number(arg) - 1] || null;
+    if (!hit) hit = tabs.find((t) => String(t.id) === arg) || null;
+    if (!hit) hit = tabs.find((t) => t.title.toLowerCase().includes(arg.toLowerCase())) || null;
+    if (!hit) {
+      this.addSys(`未找到终端「${arg}」`);
+      usage();
+      return true;
+    }
+    this.targetId = hit.id;
+    this._refreshTabSelect();
+    this.addSys(`🎯 AI 命令将在「${hit.title}」中执行`);
+    return true;
+  }
+
   send() {
     const text = this.input.value.trim();
     if (!text || this.busy) return;
+    if (text.startsWith("/") && this._handleSlash(text)) { this.input.value = ""; return; }
     this.connect();
     const doSend = () => {
       const { tab_id, ctx } = this.termContext();
@@ -1774,12 +1875,28 @@ async function connectSession(s) {
   }
 }
 
+/* the eye button beside a masked input toggles its visibility */
+function wirePwEyes(root) {
+  $$(".pw-eye", root).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const input = btn.parentElement.querySelector("input");
+      if (!input) return;
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      btn.textContent = show ? "🙈" : "👁";
+      btn.title = show ? "隐藏密码" : "显示密码";
+      input.focus();
+      try { const n = input.value.length; input.setSelectionRange(n, n); } catch (_) { }
+    });
+  });
+}
+
 function sshAuthPrompt(params, session) {
   return new Promise((resolve, reject) => {
     const { backdrop, modal } = openModal(`
       <div class="modal-head"><span>连接 ${params.host}</span><button class="m-close">×</button></div>
       <div class="modal-body">
-        <div class="form-row"><label>密码</label><input type="password" class="pw-input" placeholder="${params.username} 的登录密码"></div>
+        <div class="form-row"><label>密码</label><div class="pw-field"><input type="password" class="pw-input" placeholder="${params.username} 的登录密码"><button type="button" class="pw-eye" title="显示密码">👁</button></div></div>
         <div class="chk-row"><input type="checkbox" class="pw-save" id="pw-save-cb"><label for="pw-save-cb">保存密码到会话（明文存储于本地）</label></div>
         <div class="form-hint sa-err" style="color:var(--danger);margin-left:0"></div>
       </div>
@@ -1788,6 +1905,7 @@ function sshAuthPrompt(params, session) {
         <button class="btn primary sa-ok">连接</button>
       </div>`);
     const pwInput = $(".pw-input", modal);
+    wirePwEyes(modal);
     setTimeout(() => pwInput.focus(), 50);
     $(".sa-cancel", modal).addEventListener("click", () => { backdrop.remove(); resolve(null); });
     const doConnect = async () => {
@@ -1831,10 +1949,10 @@ function sessionModal(editing, copyOf, presetGroup) {
         <div class="form-row"><label>用户名</label><input class="f-user" placeholder="root"></div>
         <div class="form-row"><label>认证方式</label>
           <select class="f-auth"><option value="password">密码</option><option value="key">密钥文件</option></select></div>
-        <div class="form-row f-password-row"><label>密码</label><input type="password" class="f-password"></div>
+        <div class="form-row f-password-row"><label>密码</label><div class="pw-field"><input type="password" class="f-password"><button type="button" class="pw-eye" title="显示密码">👁</button></div></div>
         <div class="f-key-fields" style="display:none">
           <div class="form-row"><label>密钥路径</label><input class="f-keypath" placeholder="C:\\Users\\you\\.ssh\\id_rsa"></div>
-          <div class="form-row"><label>密钥口令</label><input type="password" class="f-passphrase"></div>
+          <div class="form-row"><label>密钥口令</label><div class="pw-field"><input type="password" class="f-passphrase"><button type="button" class="pw-eye" title="显示密码">👁</button></div></div>
         </div>
       </div>
 
@@ -1852,6 +1970,8 @@ function sessionModal(editing, copyOf, presetGroup) {
       <button class="btn ss-save">保存</button>
       <button class="btn primary ss-saveconn">保存并连接</button>
     </div>`);
+
+  wirePwEyes(modal);
 
   /* prefill */
   $(".f-name", modal).value = isEdit || copyOf ? (s.name || "") : "";
@@ -2054,7 +2174,7 @@ function settingsModal() {
             <button type="button" class="icon-btn ai-ep-history" title="历史 API 地址">▾</button>
           </div>
         </div>
-        <div class="form-row"><label>API Key</label><input type="password" class="ai-key" value="${(aiCfg.api_key || "").replace(/"/g, "&quot;")}" placeholder="sk-…" autocomplete="off"></div>
+        <div class="form-row"><label>API Key</label><div class="pw-field"><input type="password" class="ai-key" value="${(aiCfg.api_key || "").replace(/"/g, "&quot;")}" placeholder="sk-…" autocomplete="off"><button type="button" class="pw-eye" title="显示密码">👁</button></div></div>
         <div class="form-row ai-model-row">
           <label>模型</label>
           <div class="ai-model-box">
@@ -2076,6 +2196,7 @@ function settingsModal() {
 
   api("GET", "/api/ai/config").catch(() => ({ mode: "openai" })).then((aiCfg) => {
     const { backdrop, modal } = build(aiCfg || { mode: "openai" });
+    wirePwEyes(modal);
 
     /* ---- model list auto-fetch ---- */
     const modelHint = $(".ai-test-hint", modal);
