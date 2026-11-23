@@ -18,6 +18,7 @@ WindTerm 主程序并不开源（仓库只有部分组件），本项目是参�
 ## 功能
 
 - **多标签终端**：SSH / 本地 PowerShell·CMD·PowerShell 7·WSL / 串口
+- **彩色 shell（Ubuntu 风格）**：默认开启——新建 SSH（bash）会话时自动套用彩色提示符（绿色 `user@host` + 蓝色路径）与 `ls`/`ll`/`grep` 彩色别名；只在当前会话内生效，不修改远端文件（已有彩色提示符的机器保持原样），可在「设置 → 终端」关闭
 - **会话管理**：分组、保存、双击连接（数据存 `~/.windterm-lite/sessions.json`）
 - **左侧栏双标签**（MobaXterm 式）：🕘 历史会话 / 📁 目录——SSH 连接后自动切到「目录」标签，实时跟随终端 `cd`
 - **SFTP 目录浏览器**（内置于侧栏「目录」标签）：浏览/上传(含拖拽+进度)/下载/重命名/删除/新建目录；目录列表支持多选（单击单选、Ctrl 追加/取消、Shift 连选、Ctrl+A 全选、Esc 取消、Delete 删除）后批量下载与批量删除；双击文本文件直接在浏览器里打开编辑器（查找/替换、区分大小写、Ctrl+S 保存回远端，保留原编码与换行符），二进制或超大文件仍走下载
@@ -113,8 +114,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -SkipExe   
 | Ctrl+Shift+F | 终端内搜索 |
 | Ctrl+W | 关闭当前标签 |
 | Ctrl+Shift+C / V | 复制 / 粘贴 |
+| Insert / Shift+Insert | 复制 / 粘贴（PuTTY 风格） |
 | Ctrl+= / - / 0 | 放大 / 缩小 / 重置字号 |
 | Alt+1..9 | 切换标签 |
+| F2（目录面板） | 重命名选中的单个文件 |
+| Enter / Backspace（目录面板） | 打开选中项 / 返回上级目录 |
+| F5（目录面板） | 刷新目录 |
+| Ctrl+Shift+N（目录面板） | 新建文件夹 |
+| Ctrl+A / Esc / Delete（目录面板） | 全选 / 取消选择 / 删除所选 |
+
+> 「设置 → ❓ 帮助」里有完整的配色说明和快捷键表。
 
 ## 已知限制
 

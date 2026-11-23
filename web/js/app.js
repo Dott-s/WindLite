@@ -456,6 +456,7 @@ const DEFAULT_SETTINGS = {
   fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace",
   scrollback: 2000,
   theme: "dark",
+  colorShell: true,
 };
 const XTERM_THEMES = {
   dark: {
@@ -475,6 +476,22 @@ const XTERM_THEMES = {
     brightBlue: "#2f6fd8", brightMagenta: "#9a4fd8", brightCyan: "#2b8ba8", brightWhite: "#1c1e22",
   },
 };
+/* One-shot line typed into a fresh SSH bash so a plain "user@host:~$"
+   prompt looks like an Ubuntu one (colour + ls/grep aliases).  It is
+   runtime-only (no remote file is touched), only rewrites PS1 when it has
+   no colour escape at all, and removes itself from the shell history. */
+const SSH_COLOR_INIT =
+  " HISTCONTROL=${HISTCONTROL:+$HISTCONTROL:}ignorespace; " +
+  "export CLICOLOR=1 COLORTERM=truecolor; " +
+  "if [ -n \"$BASH_VERSION\" ]; then " +
+  "case \"$PS1\" in *'\\e['*|*'\\033['*|*tput*) ;; *'\\u@\\h'*|'') " +
+  "PS1='\\[\\e]0;\\u@\\h: \\w\\a\\]\\[\\e[01;32m\\]\\u@\\h\\[\\e[00m\\]:\\[\\e[01;34m\\]\\w\\[\\e[00m\\]\\$ ' ;; esac; " +
+  "alias ls='ls --color=auto'; alias ll='ls -alF'; alias la='ls -A'; " +
+  "alias l='ls -CF'; alias grep='grep --color=auto'; " +
+  "alias egrep='egrep --color=auto'; alias fgrep='fgrep --color=auto'; " +
+  "alias dir='dir --color=auto'; alias vdir='vdir --color=auto'; " +
+  "history -d $(history 1 | awk '{print $1}') 2>/dev/null; " +
+  "printf '\\033[2J\\033[3J\\033[H'; fi\r";
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem("windlite.settings") || "{}"); } catch (_) { }
@@ -746,6 +763,7 @@ class TermTab {
     this.zmodemActive = false;
     this.cols = 80; this.rows = 24;
     this._lastResize = "";
+    this.colorInit = null;   /* one-shot SSH colour init, sent when the ws opens */
   }
 
   mount() {
@@ -954,6 +972,12 @@ class TermTab {
       this._lastResize = "";
       this.term.write(""); // noop refresh
       this.ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows }));
+      if (this.colorInit) {
+        /* typed into the shell only for freshly created sessions (never on
+           re-attach), so a half-typed command is never clobbered */
+        try { this.ws.send(enc.encode(this.colorInit)); } catch (_) { }
+        this.colorInit = null;
+      }
       this.fit();
       if (this.kind === "ssh") {
         monitor.refresh();
@@ -997,6 +1021,7 @@ class TermTab {
   async reconnect() {
     try { await api("DELETE", `/api/tabs/${this.id}`); } catch (_) { }
     try {
+      this.colorInit = (this.kind === "ssh" && settings.colorShell !== false) ? SSH_COLOR_INIT : null;
       const info = await api("POST", "/api/connect", Object.assign({ cols: this.cols, rows: this.rows }, this.params));
       const oldId = this.id;
       this.id = info.id;
@@ -1642,6 +1667,7 @@ const aiPanel = new (class AIPanel {
 async function openSsh(params) {
   const info = await api("POST", "/api/connect", params);
   const t = new TermTab(params, info);
+  t.colorInit = settings.colorShell !== false ? SSH_COLOR_INIT : null;
   app.tabs.set(t.id, t);
   t.mount();
   t.activate();
@@ -1782,9 +1808,11 @@ class SftpPanel {
       }
     });
     /* no checkboxes: Ctrl+A selects every rendered row, Esc clears, Delete
-       deletes the selection (the usual single-item confirm dialog guards it) */
+       deletes, F2 renames (single selection), Enter opens, Backspace goes
+       up, F5 refreshes, Ctrl+Shift+N creates a folder */
     this.listEl.addEventListener("keydown", (e) => {
-      if (e.key === "a" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+      const mod = e.ctrlKey || e.metaKey;
+      if (e.key === "a" && mod && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         const names = rowNames();
         names.forEach((n) => this.sel.add(n));
@@ -1798,6 +1826,26 @@ class SftpPanel {
       } else if (e.key === "Delete" && this.sel.size) {
         e.preventDefault();
         this.removeSelected();
+      } else if (e.key === "F2") {
+        e.preventDefault();
+        if (this.sel.size === 1) this.rename([...this.sel][0]);
+        else if (this.sel.size > 1) toast("重命名一次只能选一个文件", "info", 2000);
+      } else if (e.key === "Enter" && this.sel.size === 1) {
+        e.preventDefault();
+        const ent = this._entries.get([...this.sel][0]);
+        if (!ent) return;
+        if (ent.is_dir) this.load(this.fullPath(ent.name));
+        else this.openFile(ent);
+      } else if (e.key === "Backspace" && !mod && !e.altKey) {
+        e.preventDefault();
+        this.goUp();
+      } else if (e.key === "F5") {
+        e.preventDefault();
+        this.load(this.cwd || ".");
+      } else if (mod && e.shiftKey && (e.key === "N" || e.key === "n")) {
+        e.preventDefault();
+        e.stopPropagation();   /* do not open the "new session" modal */
+        this.mkdir();
       }
     });
 
@@ -2681,6 +2729,8 @@ function settingsModal() {
           <option value="dark" ${settings.theme === "dark" ? "selected" : ""}>深色</option>
           <option value="light" ${settings.theme === "light" ? "selected" : ""}>浅色</option>
         </select></div>
+      <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">SSH 彩色 shell（Ubuntu 风格提示符 / ls / grep）</label></div>
+      <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
 
       <div class="st-sub">AI 助手</div>
       <div class="ai-api-fields">
@@ -2702,6 +2752,39 @@ function settingsModal() {
       </div>
       <div class="chk-row"><input type="checkbox" class="ai-confirm-cb" id="ai-confirm-cb" ${aiCfg.confirm !== false ? "checked" : ""}><label for="ai-confirm-cb">AI 执行命令前需要我确认</label></div>
       <div class="form-hint ai-test-hint">兼容 OpenAI 接口的服务均可使用（DeepSeek / GLM / 通义 / Kimi / 豆包 / OpenAI…）</div>
+
+      <details class="help-sec">
+        <summary>❓ 帮助：终端配色说明 &amp; 全部快捷键</summary>
+        <div class="help-note" style="margin-top:8px">
+          <b>哪些内容会带颜色：</b><br>
+          · 主题色板（深色/浅色）负责 ANSI 16 色 / 256 色 / 真彩色：目录蓝、符号链接青、可执行文件绿、警告黄、错误红；<br>
+          · 新建 SSH（bash）会话会自动套用 Ubuntu 风格提示符（<b>user@host</b> 绿 + 路径蓝）和 <code>ls</code>/<code>grep</code> 彩色别名，不改远端文件，可在上方关闭；<br>
+          · 本地 PowerShell 的命令语法高亮由 PSReadLine 自身配置决定，CMD / 串口 / 二进制输出保持原色。
+        </div>
+        <table class="help-table">
+          <tr><td>Ctrl+Shift+T</td><td>新建本地终端标签</td></tr>
+          <tr><td>Ctrl+Shift+N</td><td>新建 SSH 会话</td></tr>
+          <tr><td>Ctrl+Shift+F</td><td>终端内搜索</td></tr>
+          <tr><td>Ctrl+W</td><td>关闭当前标签</td></tr>
+          <tr><td>Ctrl+Shift+C / V</td><td>复制 / 粘贴</td></tr>
+          <tr><td>Insert / Shift+Insert</td><td>复制 / 粘贴（PuTTY 风格）</td></tr>
+          <tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>放大 / 缩小 / 重置字号</td></tr>
+          <tr><td>Alt+1…9</td><td>切换到第 N 个标签</td></tr>
+        </table>
+        <table class="help-table">
+          <tr><td colspan="2" class="help-cap">SFTP 目录面板（选中文件后）</td></tr>
+          <tr><td>单击 / Ctrl+单击 / Shift+单击</td><td>选择 / 追加或取消 / 连续选择</td></tr>
+          <tr><td>Ctrl+A</td><td>全选</td></tr>
+          <tr><td>F2</td><td>重命名（仅选中 1 项时）</td></tr>
+          <tr><td>Enter</td><td>打开：目录进入，文本文件在线编辑</td></tr>
+          <tr><td>Backspace</td><td>返回上级目录</td></tr>
+          <tr><td>F5</td><td>刷新目录</td></tr>
+          <tr><td>Delete</td><td>删除所选</td></tr>
+          <tr><td>Ctrl+Shift+N</td><td>新建文件夹</td></tr>
+          <tr><td>Esc</td><td>取消选择</td></tr>
+          <tr><td>拖入文件</td><td>上传到当前目录</td></tr>
+        </table>
+      </details>
     </div>
     <div class="modal-foot">
       <button class="btn st-test">测试 AI 连接</button>
@@ -2869,6 +2952,7 @@ function settingsModal() {
       settings.fontFamily = $(".st-family", modal).value.trim() || DEFAULT_SETTINGS.fontFamily;
       settings.scrollback = Math.max(100, Math.min(30000, parseInt($(".st-scroll", modal).value) || 2000));
       settings.theme = $(".st-theme", modal).value;
+      settings.colorShell = $(".st-color", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
       for (const t of app.tabs.values()) {
