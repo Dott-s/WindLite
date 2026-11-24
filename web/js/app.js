@@ -790,6 +790,7 @@ class TermTab {
     }
     this.pane.append(wrap);
     $("#panes").append(this.pane);
+    this.wrap = wrap;
 
     /* ---- xterm ---- */
     this.term = new Terminal({
@@ -1022,13 +1023,10 @@ class TermTab {
     };
     this.ws.onclose = () => {
       if (this.userClosed) return;
-      if (this.deadByServer) return; // onClosed already shown
+      if (this.deadByServer) return; // onClosed already handled
       this.status = "detached";
-      this.showOverlay("连接已断开", "窗口与服务的连接中断（会话可能仍在运行）", [
-        { label: "重新附加", primary: true, action: () => { this.hideOverlay(); this.connectWs(); } },
-        { label: "新建会话", action: () => this.reconnect() },
-        { label: "关闭标签", action: () => this.close() },
-      ]);
+      /* non-blocking: keep the buffer scrollable, R re-attaches */
+      this._enterDead("attach", "窗口与服务的连接中断（会话可能仍在运行）");
       updateStatusbar();
     };
   }
@@ -1036,12 +1034,77 @@ class TermTab {
   onClosed(error) {
     this.deadByServer = true;
     this.status = "closed";
-    const title = this.kind === "local" ? "进程已退出" : "会话已结束";
-    this.showOverlay(title, error || "", [
-      { label: "重新连接", primary: true, action: () => { this.hideOverlay(); this.reconnect(); } },
-      { label: "关闭标签", action: () => this.close() },
-    ]);
+    this._enterDead("reconnect", error || "");
     updateStatusbar();
+  }
+
+  /* ---- disconnected session, MobaXterm style ----
+     No blocking overlay, so the scrollback can still be scrolled/selected.
+     Only "R" does something (re-attach / reconnect); every other key is
+     swallowed here, which also stops Ctrl+W from closing the tab. */
+  _enterDead(mode, detail) {
+    if (this._dead) return;
+    this._dead = true;
+    this._deadMode = mode;
+    this.hideOverlay();
+    const label = mode === "attach"
+      ? "连接已断开"
+      : (this.kind === "local" ? "进程已退出" : "会话已结束");
+    const act = mode === "attach" ? "重新附加" : "重新连接";
+    try {
+      this.term.write("\r\n\x1b[2m── " + label + " · 按 R " + act + " ──\x1b[0m\r\n");
+    } catch (_) { }
+
+    const bar = el("div", "dead-bar");
+    bar.append(el("span", "dead-msg", label));
+    const k = el("kbd", "", "R");
+    bar.append(el("span", "", "按"));
+    bar.append(k);
+    bar.append(el("span", "", act));
+    const go = el("span", "dead-act", "立即" + act);
+    go.addEventListener("click", () => this._retryDead());
+    bar.append(go);
+    const x = el("span", "dead-close", "关闭标签");
+    x.addEventListener("click", () => this.close());
+    bar.append(x);
+    if (detail) bar.title = detail;
+    this.deadBar = bar;
+    this.wrap.append(bar);
+
+    /* capture phase: nothing reaches xterm or the global shortcuts */
+    this._deadKey = (ev) => {
+      if (!this._dead || app.activeId !== this.id) return;
+      const t = ev.target;
+      const tag = (t && t.tagName || "").toUpperCase();
+      const inPane = !!(t && this.pane && this.pane.contains(t));
+      if (!inPane && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable))) return;
+      const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (plain && (ev.key === "r" || ev.key === "R")) this._retryDead();
+    };
+    document.addEventListener("keydown", this._deadKey, true);
+  }
+
+  _retryDead() {
+    if (!this._dead) return;
+    const mode = this._deadMode;
+    this._exitDead();
+    this.deadByServer = false;
+    this.status = "connecting";
+    updateStatusbar();
+    if (mode === "attach") this.connectWs();
+    else this.reconnect();
+  }
+
+  _exitDead() {
+    if (!this._dead && !this.deadBar && !this._deadKey) return;
+    this._dead = false;
+    if (this._deadKey) {
+      document.removeEventListener("keydown", this._deadKey, true);
+      this._deadKey = null;
+    }
+    if (this.deadBar) { this.deadBar.remove(); this.deadBar = null; }
   }
 
   /* ---- reconnect history: keep what the previous session printed ---- */
@@ -1174,6 +1237,7 @@ class TermTab {
 
 
   async reconnect() {
+    this._exitDead();
     /* keep what the old session printed: snapshot it before tearing down */
     let snap = "";
     try { snap = this.snapshotAnsi(); } catch (_) { snap = ""; }
@@ -1256,6 +1320,7 @@ class TermTab {
   close() {
     if (this.userClosed) return;
     this.userClosed = true;
+    this._exitDead();
     api("DELETE", `/api/tabs/${this.id}`).catch(() => { });
     try { this.ws && this.ws.close(); } catch (_) { }
     try { this._ro.disconnect(); } catch (_) { }
@@ -2923,13 +2988,15 @@ function settingsModal() {
           · 主题色板（深色/浅色）负责 ANSI 16 色 / 256 色 / 真彩色：目录蓝、符号链接青、可执行文件绿、警告黄、错误红；<br>
           · 新建 SSH（bash）会话会自动套用 Ubuntu 风格提示符（<b>user@host</b> 绿 + 路径蓝）和 <code>ls</code>/<code>grep</code> 彩色别名，不改远端文件，可在上方关闭；<br>
           · 本地 PowerShell 的命令语法高亮由 PSReadLine 自身配置决定，CMD / 串口 / 二进制输出保持原色。<br>
-          · 断开后点「重新连接」不会丢内容：上次的输出（含颜色）会保留在屏幕上方，用「上次输出 · 已重新连接」分隔线和「新会话」标出断点。
+          · 断开后点「重新连接」不会丢内容：上次的输出（含颜色）会保留在屏幕上方，用「上次输出 · 已重新连接」分隔线和「新会话」标出断点。<br>
+          · 会话结束/连接断开时不弹遮罩：历史输出照常可以滚动、选中复制；按 <b>R</b> 重连（其它按键一律忽略，误按 Ctrl+W 也不会关掉标签），也可点底部提示条上的「立即重连 / 关闭标签」。
         </div>
         <table class="help-table">
           <tr><td>Ctrl+Shift+T</td><td>新建本地终端标签</td></tr>
           <tr><td>Ctrl+Shift+N</td><td>新建 SSH 会话</td></tr>
           <tr><td>Ctrl+Shift+F</td><td>终端内搜索</td></tr>
           <tr><td>Ctrl+W</td><td>关闭当前标签</td></tr>
+          <tr><td>R（会话结束后）</td><td>重连 / 重新附加（其它按键无反应）</td></tr>
           <tr><td>Ctrl+Shift+C / V</td><td>复制 / 粘贴</td></tr>
           <tr><td>Insert / Shift+Insert</td><td>复制 / 粘贴（PuTTY 风格）</td></tr>
           <tr><td>Ctrl+= / Ctrl+- / Ctrl+0</td><td>放大 / 缩小 / 重置字号</td></tr>

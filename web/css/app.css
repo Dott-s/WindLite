@@ -174,6 +174,28 @@ body {
 .pane-overlay .ov-title { font-size: 15px; color: var(--fg); }
 .pane-overlay .ov-err { color: var(--fg-dim); font-size: 12px; max-width: 70%; text-align: center; }
 
+/* disconnected session: a hint bar instead of a blocking overlay, so the
+   scrollback stays scrollable/selectable (MobaXterm-like) */
+.dead-bar {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 12px; border-radius: 6px;
+  background: rgba(28, 30, 36, .94); border: 1px solid var(--border);
+  color: var(--fg-dim); font-size: 12px; z-index: 6; pointer-events: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .35); white-space: nowrap;
+}
+.dead-bar .dead-msg { color: var(--fg); }
+.dead-bar kbd {
+  background: var(--bg3); border: 1px solid var(--border); border-radius: 4px;
+  padding: 0 5px; color: var(--fg); font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11px; line-height: 16px;
+}
+.dead-bar .dead-act, .dead-bar .dead-close {
+  pointer-events: auto; cursor: pointer; color: var(--accent);
+}
+.dead-bar .dead-close { color: var(--fg-dim); }
+.dead-bar .dead-act:hover, .dead-bar .dead-close:hover { text-decoration: underline; }
+
 /* ---------- sftp (mounted in the sidebar 目录 tab) ---------- */
 .sftp {
   flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
