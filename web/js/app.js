@@ -491,7 +491,11 @@ const SSH_COLOR_INIT =
   "alias egrep='egrep --color=auto'; alias fgrep='fgrep --color=auto'; " +
   "alias dir='dir --color=auto'; alias vdir='vdir --color=auto'; " +
   "history -d $(history 1 | awk '{print $1}') 2>/dev/null; " +
-  "printf '\\033[2J\\033[3J\\033[H'; fi\r";
+  "printf '\\033[2J\\033[3J\\033[H'; printf '\\033]777;WLINIT-DONE\\a'; fi\r";
+/* marker emitted right after the init clears the screen: the frontend waits
+   for it before replaying the previous session's output, so the replay is not
+   wiped by that clear. */
+const SSH_INIT_MARK = "\x1b]777;WLINIT-DONE\x07";
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem("windlite.settings") || "{}"); } catch (_) { }
@@ -764,6 +768,10 @@ class TermTab {
     this.cols = 80; this.rows = 24;
     this._lastResize = "";
     this.colorInit = null;   /* one-shot SSH colour init, sent when the ws opens */
+    this._replay = null;         /* ANSI snapshot replayed after a reconnect */
+    this._replayPending = false; /* waiting for SSH_INIT_MARK in the stream */
+    this._replayBuf = null;
+    this._replayTimer = null;
   }
 
   mount() {
@@ -978,6 +986,19 @@ class TermTab {
         try { this.ws.send(enc.encode(this.colorInit)); } catch (_) { }
         this.colorInit = null;
       }
+      if (this._replayPending) {
+        /* the init clears the screen remotely; replay after its marker, or
+           after a short timeout if the shell never emits it (zsh/sh/…) */
+        if (this._replayTimer) clearTimeout(this._replayTimer);
+        this._replayTimer = setTimeout(() => {
+          this._replayTimer = null;
+          if (!this._replayPending) return;
+          this._replayPending = false;
+          if (this._replayBuf) { try { this.sentry.consume(this._replayBuf); } catch (_) { } }
+          this._replayBuf = null;
+          this._writeReplay();
+        }, 3000);
+      }
       this.fit();
       if (this.kind === "ssh") {
         monitor.refresh();
@@ -992,7 +1013,12 @@ class TermTab {
         if (ctl && ctl.type === "closed") this.onClosed(ctl.error);
         return;
       }
-      try { this.sentry.consume(new Uint8Array(ev.data)); } catch (_) { }
+      let bytes = new Uint8Array(ev.data);
+      if (this._replayPending) {
+        try { bytes = this._feedReplay(bytes); } catch (_) { this._replayPending = false; }
+        if (!bytes || !bytes.length) return;
+      }
+      try { this.sentry.consume(bytes); } catch (_) { }
     };
     this.ws.onclose = () => {
       if (this.userClosed) return;
@@ -1018,10 +1044,145 @@ class TermTab {
     updateStatusbar();
   }
 
+  /* ---- reconnect history: keep what the previous session printed ---- */
+  /* Serialise the buffer (scrollback + screen) back to ANSI text so it can be
+     re-printed after the new session clears the screen.  Trailing blank lines
+     are dropped and the length is capped so a huge buffer stays cheap. */
+  snapshotAnsi(maxLines = 600) {
+    let b = null;
+    try { b = this.term.buffer.active; } catch (_) { return ""; }
+    if (!b) return "";
+    let end = b.length;
+    while (end > 0) {
+      const ln = b.getLine(end - 1);
+      const t = ln ? ln.translateToString(true) : "";
+      if (t && t.trim()) break;
+      end--;
+    }
+    const start = Math.max(0, end - maxLines);
+    const out = [];
+    for (let y = start; y < end; y++) {
+      const ln = b.getLine(y);
+      if (!ln) continue;
+      out.push(this._lineAnsi(ln));
+    }
+    return out.join("\r\n").replace(/[ \t]+$/gm, "");
+  }
+
+  /* one buffer line -> ANSI string (colours kept, trailing spaces dropped) */
+  _lineAnsi(line) {
+    const cells = [];
+    let lastNonSpace = -1;
+    const cols = line.length;
+    for (let x = 0; x < cols; x++) {
+      let cell = null;
+      try { cell = line.getCell(x); } catch (_) { break; }
+      if (!cell) break;
+      let w = 1;
+      try { w = cell.getWidth(); } catch (_) { }
+      if (w === 0) continue;               /* second half of a wide char */
+      const ch = cell.getChars() || " ";
+      let sgr = "";
+      try { sgr = this._cellSgr(cell); } catch (_) { sgr = ""; }
+      cells.push({ ch: w > 1 ? ch + " " : ch, sgr: sgr });
+      if (ch.trim()) lastNonSpace = cells.length - 1;
+    }
+    let s = "";
+    let cur = "";
+    for (let i = 0; i <= lastNonSpace; i++) {
+      const c = cells[i];
+      if (c.sgr !== cur) { s += c.sgr || "\x1b[0m"; cur = c.sgr; }
+      s += c.ch;
+    }
+    if (cur) s += "\x1b[0m";
+    return s;
+  }
+
+  /* minimal SGR for one cell: just what coloured command output needs */
+  _cellSgr(cell) {
+    const p = [];
+    try {
+      if (cell.isBold() ) p.push("1");
+      if (cell.isDim()) p.push("2");
+      if (cell.isItalic()) p.push("3");
+      if (cell.isUnderline()) p.push("4");
+      if (cell.isInverse()) p.push("7");
+      if (cell.isFgPalette()) p.push("38;5;" + cell.getFgColor());
+      else if (cell.isFgRGB()) {
+        const v = cell.getFgColor();
+        p.push("38;2;" + ((v >> 16) & 255) + ";" + ((v >> 8) & 255) + ";" + (v & 255));
+      }
+      if (cell.isBgPalette()) p.push("48;5;" + cell.getBgColor());
+      else if (cell.isBgRGB()) {
+        const v = cell.getBgColor();
+        p.push("48;2;" + ((v >> 16) & 255) + ";" + ((v >> 8) & 255) + ";" + (v & 255));
+      }
+    } catch (_) { return ""; }
+    return p.length ? "\x1b[" + p.join(";") + "m" : "";
+  }
+
+  /* Bytes arriving while we wait for SSH_INIT_MARK: pass through everything
+     before the marker, then replay the snapshot, then the rest. */
+  _feedReplay(chunk) {
+    const mark = this._markBytes || (this._markBytes = new TextEncoder().encode(SSH_INIT_MARK));
+    const buf = this._replayBuf ? this._concatBytes(this._replayBuf, chunk) : chunk;
+    const idx = this._indexOfBytes(buf, mark);
+    if (idx < 0) {
+      const keep = Math.min(buf.length, mark.length - 1);
+      this._replayBuf = buf.slice(buf.length - keep);
+      return buf.slice(0, buf.length - keep);
+    }
+    this._replayPending = false;
+    this._replayBuf = null;
+    if (this._replayTimer) { clearTimeout(this._replayTimer); this._replayTimer = null; }
+    const before = buf.slice(0, idx);
+    if (before.length) { try { this.sentry.consume(before); } catch (_) { } }
+    this._writeReplay();
+    return buf.slice(idx + mark.length);
+  }
+
+  _concatBytes(a, b) {
+    const r = new Uint8Array(a.length + b.length);
+    r.set(a, 0);
+    r.set(b, a.length);
+    return r;
+  }
+
+  _indexOfBytes(buf, mark) {
+    outer:
+    for (let i = 0; i + mark.length <= buf.length; i++) {
+      for (let j = 0; j < mark.length; j++) if (buf[i + j] !== mark[j]) continue outer;
+      return i;
+    }
+    return -1;
+  }
+
+  /* print the saved output, fenced by dim separator lines */
+  _writeReplay() {
+    const snap = this._replay;
+    this._replay = null;
+    if (!snap) return;
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    const bar = "\x1b[2m" + "-".repeat(16);
+    try {
+      this.term.write("\r\n" + bar + " 上次输出 · 已重新连接（" + hh + "） " + "-".repeat(16) + "\x1b[0m\r\n");
+      this.term.write(snap + "\r\n");
+      this.term.write(bar + " 新会话 " + "-".repeat(16) + "\x1b[0m\r\n");
+    } catch (_) { }
+  }
+
+
   async reconnect() {
+    /* keep what the old session printed: snapshot it before tearing down */
+    let snap = "";
+    try { snap = this.snapshotAnsi(); } catch (_) { snap = ""; }
     try { await api("DELETE", `/api/tabs/${this.id}`); } catch (_) { }
     try {
       this.colorInit = (this.kind === "ssh" && settings.colorShell !== false) ? SSH_COLOR_INIT : null;
+      this._replay = snap || null;
+      this._replayBuf = null;
+      this._replayPending = !!(snap && this.colorInit);
       const info = await api("POST", "/api/connect", Object.assign({ cols: this.cols, rows: this.rows }, this.params));
       const oldId = this.id;
       this.id = info.id;
@@ -1036,7 +1197,9 @@ class TermTab {
         aiPanel._refreshTabSelect();
       } catch (_) { }
       this.connectWs();
+      if (this._replay && !this._replayPending) this._writeReplay();  /* no clear happens */
     } catch (e) {
+      this._replay = null; this._replayPending = false;
       toast("重连失败: " + e.message, "error");
       this.onClosed(e.message);
     }
@@ -2759,7 +2922,8 @@ function settingsModal() {
           <b>哪些内容会带颜色：</b><br>
           · 主题色板（深色/浅色）负责 ANSI 16 色 / 256 色 / 真彩色：目录蓝、符号链接青、可执行文件绿、警告黄、错误红；<br>
           · 新建 SSH（bash）会话会自动套用 Ubuntu 风格提示符（<b>user@host</b> 绿 + 路径蓝）和 <code>ls</code>/<code>grep</code> 彩色别名，不改远端文件，可在上方关闭；<br>
-          · 本地 PowerShell 的命令语法高亮由 PSReadLine 自身配置决定，CMD / 串口 / 二进制输出保持原色。
+          · 本地 PowerShell 的命令语法高亮由 PSReadLine 自身配置决定，CMD / 串口 / 二进制输出保持原色。<br>
+          · 断开后点「重新连接」不会丢内容：上次的输出（含颜色）会保留在屏幕上方，用「上次输出 · 已重新连接」分隔线和「新会话」标出断点。
         </div>
         <table class="help-table">
           <tr><td>Ctrl+Shift+T</td><td>新建本地终端标签</td></tr>
