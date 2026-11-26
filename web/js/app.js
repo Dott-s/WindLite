@@ -73,6 +73,21 @@ function toast(msg, type = "info", ms = 3500) {
   setTimeout(() => t.remove(), ms);
 }
 
+/* paramiko reports a rejected / dead sftp channel as the bare text
+   "Channel closed." - say what actually happened instead */
+function channelError(e) {
+  const m = (e && e.message) || String(e == null ? "" : e);
+  return /channel closed|socket is closed|eof|timed out|timeout|refused|unreachable|failed to fetch|network/i.test(m);
+}
+
+function sftpErrorText(e) {
+  const m = (e && e.message) || String(e == null ? "" : e);
+  if (channelError(e)) {
+    return "远端没有可用的 SFTP（服务器拒绝 sftp 请求或通道已关闭）";
+  }
+  return m;
+}
+
 /* ---------- modal ---------- */
 function openModal(html) {
   const backdrop = el("div", "modal-backdrop");
@@ -1255,7 +1270,7 @@ class TermTab {
       this.deadByServer = false;
       $(".t-title", this.chip).textContent = this.title;
       this.chip.title = this.title;
-      if (this.sftp) this.sftp.cwd = "";
+      if (this.sftp) { this.sftp.cwd = ""; this.sftp.reset(); }
       try {
         if (aiPanel.targetId === oldId) aiPanel.targetId = this.id;
         aiPanel._refreshTabSelect();
@@ -1934,6 +1949,12 @@ class SftpPanel {
     this.follow = true;      /* auto-follow the terminal cwd */
     this.home = null;
     this._lastChecked = null;
+    /* a fresh auto-connect gets 3 tries; after 3 failures in a row we stop
+       polling until the user clicks the panel again (another 3 tries) */
+    this.SFTP_MAX_TRIES = 3;
+    this._tries = 0;          /* consecutive failed attempts */
+    this._stopped = false;    /* gave up: no automatic attempts any more */
+    this._loading = null;     /* in-flight load promise (dedupes attempts) */
     this.el = el("div", "sftp hidden");
     this.el.innerHTML = `
       <div class="sftp-head">
@@ -2107,7 +2128,12 @@ class SftpPanel {
 
     /* real-time tracking by default: probe the shell's real cwd via the
        backend every 2s (invisible side channel, no prompt, no injection) */
-    this._pollTimer = setInterval(() => this.pollCwd(), 2000);
+    this._startPoll();
+
+    /* clicking the panel after we gave up starts a new round of 3 tries */
+    this.el.addEventListener("click", () => {
+      if (this._stopped) this.retry();
+    });
 
     /* drag & drop upload */
     this.el.addEventListener("dragover", (e) => { e.preventDefault(); this.el.classList.add("drag-over"); });
@@ -2207,7 +2233,7 @@ class SftpPanel {
 
   /* active probe: exact cwd straight from the remote shell's /proc entry */
   async pollCwd() {
-    if (this.tab.zmodemActive) return;
+    if (this._stopped || this.tab.zmodemActive) return;
     let r = null;
     try {
       r = await api("GET", `/api/tabs/${this.tab.id}/sftp/cwd`);
@@ -2235,8 +2261,16 @@ class SftpPanel {
     }
   }
 
-  dispose() {
+  _startPoll() {
+    if (!this._pollTimer) this._pollTimer = setInterval(() => this.pollCwd(), 2000);
+  }
+  _stopPoll() {
     if (this._pollTimer) { clearInterval(this._pollTimer); this._pollTimer = null; }
+  }
+
+  dispose() {
+    this._stopPoll();
+    if (this._refreshTimer) { clearTimeout(this._refreshTimer); this._refreshTimer = null; }
   }
 
   /* ---------- navigation ---------- */
@@ -2255,21 +2289,72 @@ class SftpPanel {
     this.load(parent);
   }
 
+  /* one failed attempt: show the reason, and after SFTP_MAX_TRIES channel
+     failures in a row stop polling so the user is not spammed with toasts */
+  _attemptFailed(err) {
+    const msg = sftpErrorText(err);
+    if (!channelError(err)) {
+      /* ordinary problem (no such directory, permission, ...): report it but
+         do not burn the retry budget used for "the server has no sftp" */
+      this.setStatus("加载失败: " + msg);
+      toast("SFTP: " + msg, "error");
+      return;
+    }
+    this._tries++;
+    if (this._tries >= this.SFTP_MAX_TRIES) {
+      this._stopped = true;
+      this._stopPoll();
+      this.el.classList.add("sftp-dead");
+      this.setStatus(`SFTP 不可用：已尝试 ${this.SFTP_MAX_TRIES} 次，点击面板重新尝试`);
+      toast(msg + `（已停止自动重试，点击目录面板可再试 ${this.SFTP_MAX_TRIES} 次）`, "error", 6000);
+    } else {
+      this.setStatus(`加载失败（${this._tries}/${this.SFTP_MAX_TRIES}）：${msg}`);
+    }
+  }
+
+  isStopped() { return this._stopped; }
+
+  /* forget the failure budget (new session / reconnect / user retry) */
+  reset() {
+    this._tries = 0;
+    this._stopped = false;
+    this.el.classList.remove("sftp-dead");
+    this._startPoll();
+  }
+
+  /* user asked for another round: another 3 automatic attempts */
+  retry() {
+    this.reset();
+    this.load(this.cwd || ".", false);
+    this.pollCwd();
+  }
+
   async load(path, manual = true) {
+    if (this._stopped) {
+      /* while stopped only an explicit user action may start a new round */
+      if (!manual) return;
+      this.reset();
+    }
+    if (this._loading) return this._loading;
     if (manual) this.setFollow(false, true);
     this.setStatus("加载中…");
-    try {
-      const r = await api("GET", `/api/tabs/${this.tab.id}/sftp/list?path=${encodeURIComponent(path)}`);
-      if (r.cwd !== this.cwd) { this.sel.clear(); this._anchor = null; }
-      this.cwd = r.cwd;
-      this.pathInput.value = r.cwd;
-      this.render(r.entries);
-      this.setStatus(r.cwd);
-      updateStatusbar();
-    } catch (e) {
-      this.setStatus("加载失败: " + e.message);
-      toast("SFTP: " + e.message, "error");
-    }
+    this._loading = (async () => {
+      try {
+        const r = await api("GET", `/api/tabs/${this.tab.id}/sftp/list?path=${encodeURIComponent(path)}`);
+        if (r.cwd !== this.cwd) { this.sel.clear(); this._anchor = null; }
+        this.cwd = r.cwd;
+        this.pathInput.value = r.cwd;
+        this.render(r.entries);
+        this.setStatus(r.cwd);
+        this._tries = 0;
+        updateStatusbar();
+      } catch (e) {
+        this._attemptFailed(e);
+      } finally {
+        this._loading = null;
+      }
+    })();
+    return this._loading;
   }
 
   render(entries) {
@@ -2355,7 +2440,7 @@ class SftpPanel {
     try {
       r = await api("GET", `/api/tabs/${this.tab.id}/sftp/read?path=${encodeURIComponent(path)}`);
     } catch (e) {
-      toast("打开失败: " + e.message, "error");
+      toast("打开失败: " + sftpErrorText(e), "error");
       return;
     }
     if (!r || r.binary) {
@@ -2486,7 +2571,7 @@ class SftpPanel {
     try {
       await api("POST", `/api/tabs/${this.tab.id}/sftp/mkdir`, { path: this.fullPath(name) });
       this.load(this.cwd);
-    } catch (e) { toast("SFTP: " + e.message, "error"); }
+    } catch (e) { toast("SFTP: " + sftpErrorText(e), "error"); }
   }
 
   async rename(name) {
@@ -2495,7 +2580,7 @@ class SftpPanel {
     try {
       await api("POST", `/api/tabs/${this.tab.id}/sftp/rename`, { from: this.fullPath(name), to: this.fullPath(nn) });
       this.load(this.cwd);
-    } catch (e) { toast("SFTP: " + e.message, "error"); }
+    } catch (e) { toast("SFTP: " + sftpErrorText(e), "error"); }
   }
 
   async remove(name, isDir) {
@@ -2503,7 +2588,7 @@ class SftpPanel {
     try {
       await api("POST", `/api/tabs/${this.tab.id}/sftp/rm`, { path: this.fullPath(name) });
       this.load(this.cwd);
-    } catch (e) { toast("SFTP: " + e.message, "error"); }
+    } catch (e) { toast("SFTP: " + sftpErrorText(e), "error"); }
   }
 }
 
@@ -3266,7 +3351,12 @@ function setSideTab(name) {
   $$(".side-tab").forEach((b) => b.classList.toggle("active", b.dataset.side === name));
   $("#side-sessions").classList.toggle("hidden", name !== "sessions");
   $("#side-files").classList.toggle("hidden", name !== "files");
-  if (name === "files") refreshSideFiles();
+  if (name === "files") {
+    refreshSideFiles();
+    /* clicking the 目录 tab again is an explicit "try the SFTP again" */
+    const t = activeTab();
+    if (t && t.sftp && t.sftp.isStopped()) t.sftp.retry();
+  }
 }
 
 /* show the active tab's remote file browser inside the sidebar */

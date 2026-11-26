@@ -8,6 +8,14 @@ import time
 # saves ~12 MB of memory until an SSH / serial session is actually opened.
 
 
+def _sftp_channel_dead(exc):
+    """True when the cached SFTP channel is gone: the server closed it, or it
+    rejected the sftp subsystem request (paramiko then only says
+    "Channel closed." / "Socket is closed")."""
+    msg = str(exc).lower()
+    return "channel closed" in msg or "socket is closed" in msg
+
+
 class BaseTab:
     def __init__(self, loop, tid, kind, title):
         self.loop = loop
@@ -157,7 +165,23 @@ class SshTab(BaseTab):
         client must serialize."""
         sftp = self.sftp_client()
         with self._sftp_lock:
-            return fn(sftp, *args, **kwargs)
+            try:
+                return fn(sftp, *args, **kwargs)
+            except Exception as e:
+                # the channel was closed/rejected by the server: drop it so the
+                # next attempt opens a fresh one instead of failing forever
+                if _sftp_channel_dead(e):
+                    self._drop_sftp()
+                raise
+
+    def _drop_sftp(self):
+        """Forget the shared SFTP client (caller holds self._sftp_lock)."""
+        sftp, self._sftp = self._sftp, None
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def open_sftp_dedicated(self):
         """A private SFTP channel for bulk transfers; independent of the
@@ -173,6 +197,8 @@ class SshTab(BaseTab):
     def close(self):
         self.running = False
         self.status = "closed"
+        with self._sftp_lock:
+            self._drop_sftp()
         try:
             if self.chan:
                 self.chan.close()
