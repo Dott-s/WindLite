@@ -212,9 +212,18 @@ async def tab_ws(request):
 
     ws = web.WebSocketResponse(autoping=True)
     await ws.prepare(request)
-    tab.websockets.add(ws)
-    if tab.status == "connected":
-        await ws.send_json({"type": "ready", "tab": tab.info()})
+    await tab.attach(ws)
+    try:
+        if tab.status == "connected":
+            await ws.send_json({"type": "ready", "tab": tab.info()})
+        elif tab.status == "connecting":
+            await ws.send_json({"type": "status", "status": "connecting", "tab": tab.info()})
+        elif tab.error:
+            # failed before this websocket attached: deliver the reason now
+            await ws.send_json({"type": "closed", "error": tab.error, "tab": tab.info()})
+    except Exception:  # noqa: BLE001
+        tab.websockets.discard(ws)
+        return ws
 
     try:
         async for msg in ws:
@@ -245,6 +254,9 @@ def _ssh_tab_or_error(handler):
         tab = tm.get(int(request.match_info["tid"]))
         if not tab or tab.kind != "ssh":
             return json_error("not an ssh tab", 404)
+        if tab.status != "connected":
+            # still dialling (or already gone): sftp/monitor have no channel yet
+            return json_error("tab is %s" % tab.status, 409)
         return await handler(request, tab)
     return wrapped
 
@@ -387,6 +399,10 @@ def _parse_monitor(out):
                 d["host"] = " ".join(parts[1:])
         except (ValueError, IndexError):
             pass
+    # busybox date has no %N: the "ts" line is then unusable, so fall back to
+    # the local clock. Without it the network-rate math below raised KeyError
+    # and the whole monitor request returned 500 on BMCs.
+    d.setdefault("ts", int(time.time() * 1000))
     return d
 
 

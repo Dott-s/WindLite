@@ -88,6 +88,27 @@ function sftpErrorText(e) {
   return m;
 }
 
+/* dedupe key: "am I already dialling this target?" (null for local tabs) */
+function sshConnKey(p) {
+  if (!p) return null;
+  if (p.kind === "serial") return "serial|" + p.serial_port + "|" + (p.baud || 115200);
+  if (p.kind !== "ssh") return null;
+  return "ssh|" + (p.username || "root") + "@" + p.host + ":" + (p.port || 22);
+}
+
+/* turn the backend/paramiko wording into something actionable */
+function connErrorText(err) {
+  const m = String(err == null ? "" : err).replace(/^connect failed:\s*/i, "").trim();
+  if (/timed out|timeout/i.test(m)) return "连接超时（主机未开机或网络不通）";
+  if (/refused/i.test(m)) return "连接被拒绝（端口未开放或服务未启动）";
+  if (/unable to connect/i.test(m)) return "无法建立连接（端口未开放或主机不可达）";
+  if (/no route|unreachable/i.test(m)) return "网络不可达";
+  if (/auth|password|publickey/i.test(m)) return "认证失败（用户名 / 密码 / 密钥不正确）";
+  if (/name or service not known|nodename|getaddrinfo/i.test(m)) return "主机名解析失败";
+  if (/reset by peer/i.test(m)) return "连接被重置";
+  return m || "连接失败";
+}
+
 /* ---------- modal ---------- */
 function openModal(html) {
   const backdrop = el("div", "modal-backdrop");
@@ -525,6 +546,8 @@ const app = {
   activeId: null,
   sessions: [],
   shells: [{ id: "powershell", label: "PowerShell" }, { id: "cmd", label: "CMD" }],
+  connPending: new Map(),   // key -> TermTab still dialling (see sshConnKey)
+  connClaim: new Set(),     // keys with an in-flight /api/connect request
 };
 function activeTab() { return app.tabs.get(app.activeId); }
 
@@ -777,6 +800,9 @@ class TermTab {
     this.kind = info.kind;
     this.title = info.title;
     this.status = info.status || "connecting";
+    this.connKey = sshConnKey(Object.assign({ kind: info.kind || "ssh" }, params));
+    this._everConnected = this.status === "connected";
+    this._authAsked = false;
     this.deadByServer = false;
     this.userClosed = false;
     this.zmodemActive = false;
@@ -972,6 +998,16 @@ class TermTab {
 
     this.connectWs();
     this.fit();
+    if (this.kind === "ssh" && this.status !== "connected") this._showConnecting();
+  }
+
+  /* the ssh dial now happens in the background, so the tab exists first */
+  _showConnecting() {
+    const p = this.params || {};
+    const target = p.host ? `${p.username || "root"}@${p.host}:${p.port || 22}` : "";
+    this.chip.classList.add("connecting");
+    this.showOverlay(target ? "正在连接 " + target + " …" : "正在连接…", "",
+      [{ label: "取消", action: () => this.close() }]);
   }
 
   kindIcon() {
@@ -992,7 +1028,6 @@ class TermTab {
     this.ws = new WebSocket(`ws://${location.host}/ws/tab/${this.id}`);
     this.ws.binaryType = "arraybuffer";
     this.ws.onopen = () => {
-      this.status = "connected";
       this._lastResize = "";
       this.term.write(""); // noop refresh
       this.ws.send(JSON.stringify({ type: "resize", cols: this.cols, rows: this.rows }));
@@ -1016,7 +1051,7 @@ class TermTab {
         }, 3000);
       }
       this.fit();
-      if (this.kind === "ssh") {
+      if (this.kind === "ssh" && this.status === "connected") {
         monitor.refresh();
         if (this.sftp) this.sftp.pollCwd();   /* start cwd tracking right away */
       }
@@ -1026,7 +1061,13 @@ class TermTab {
       if (typeof ev.data === "string") {
         let ctl = null;
         try { ctl = JSON.parse(ev.data); } catch (_) { return; }
-        if (ctl && ctl.type === "closed") this.onClosed(ctl.error);
+        if (!ctl) return;
+        if (ctl.type === "ready") { this._onReady(ctl.tab); return; }
+        if (ctl.type === "status") {
+          if (ctl.status) { this.status = ctl.status; updateStatusbar(); }
+          return;
+        }
+        if (ctl.type === "closed") this.onClosed(ctl.error);
         return;
       }
       let bytes = new Uint8Array(ev.data);
@@ -1039,39 +1080,108 @@ class TermTab {
     this.ws.onclose = () => {
       if (this.userClosed) return;
       if (this.deadByServer) return; // onClosed already handled
+      const dialling = this.status === "connecting";
       this.status = "detached";
       /* non-blocking: keep the buffer scrollable, R re-attaches */
-      this._enterDead("attach", "窗口与服务的连接中断（会话可能仍在运行）");
+      this._enterDead("attach", dialling
+        ? "与后台服务的连接中断，连接状态未知"
+        : "窗口与服务的连接中断（会话可能仍在运行）");
       updateStatusbar();
     };
+  }
+
+  /* the backend finished dialling: unblock the tab and start the extras */
+  _onReady(info) {
+    this.status = "connected";
+    this._everConnected = true;
+    this._authAsked = false;
+    if (info) {
+      if (info.id) this._setId(info.id);
+      if (info.title) {
+        this.title = info.title;
+        $(".t-title", this.chip).textContent = info.title;
+        this.chip.title = info.title;
+      }
+    }
+    this.chip.classList.remove("connecting");
+    this.hideOverlay();
+    if (this.connKey && app.connPending.get(this.connKey) === this) app.connPending.delete(this.connKey);
+    updateStatusbar();
+    if (this.kind === "ssh") {
+      monitor.refresh();
+      if (this.sftp) { this.sftp.reset(); this.sftp.pollCwd(); }
+    }
   }
 
   onClosed(error) {
     this.deadByServer = true;
     this.status = "closed";
-    this._enterDead("reconnect", error || "");
+    this.chip.classList.remove("connecting");
+    if (this.connKey && app.connPending.get(this.connKey) === this) app.connPending.delete(this.connKey);
+    const failed = !this._everConnected;
+    this._enterDead("reconnect", error || "", failed ? "连接失败" : null);
     updateStatusbar();
+    /* no stored/valid password: offer one instead of a dead end */
+    if (failed && error && /auth|password|publickey/i.test(error) && !this._authAsked) {
+      this._authAsked = true;
+      this._askPassword();
+    }
+  }
+
+  /* ask for a password and re-dial the same tab (auth failures only) */
+  _askPassword() {
+    const p = this.params || {};
+    const host = (p.host || "") + (p.port && p.port !== 22 ? ":" + p.port : "");
+    const { backdrop, modal } = openModal(`
+      <div class="modal-head"><span>认证失败 · ${escHtml(host)}</span><button class="m-close">×</button></div>
+      <div class="modal-body">
+        <div class="form-row"><label>密码</label><div class="pw-field">
+          <input type="password" class="pw-input" placeholder="${escHtml(p.username || "root")} 的登录密码">
+          <button type="button" class="pw-eye" title="显示密码">👁</button></div></div>
+        <div class="form-hint sa-err" style="color:var(--danger)"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn sa-cancel">取消</button>
+        <button class="btn primary sa-ok">重新连接</button>
+      </div>`);
+    const pwInput = $(".pw-input", modal);
+    wirePwEyes(modal);
+    setTimeout(() => pwInput.focus(), 50);
+    const done = (pw) => {
+      backdrop.remove();
+      this._authAsked = false;
+      if (pw == null) return;
+      this.params.password = pw;
+      this._everConnected = false;
+      this._retryDead();
+    };
+    $(".sa-cancel", modal).addEventListener("click", () => done(null));
+    $(".m-close", modal).addEventListener("click", () => done(null));
+    $(".sa-ok", modal).addEventListener("click", () => done(pwInput.value));
+    pwInput.addEventListener("keydown", (e) => { if (e.key === "Enter") done(pwInput.value); });
   }
 
   /* ---- disconnected session, MobaXterm style ----
      No blocking overlay, so the scrollback can still be scrolled/selected.
      Only "R" does something (re-attach / reconnect); every other key is
      swallowed here, which also stops Ctrl+W from closing the tab. */
-  _enterDead(mode, detail) {
+  _enterDead(mode, detail, labelOverride) {
     if (this._dead) return;
     this._dead = true;
     this._deadMode = mode;
     this.hideOverlay();
-    const label = mode === "attach"
+    const label = labelOverride || (mode === "attach"
       ? "连接已断开"
-      : (this.kind === "local" ? "进程已退出" : "会话已结束");
+      : (this.kind === "local" ? "进程已退出" : "会话已结束"));
+    const why = detail ? connErrorText(detail) : "";
     const act = mode === "attach" ? "重新附加" : "重新连接";
     try {
-      this.term.write("\r\n\x1b[2m── " + label + " · 按 R " + act + " ──\x1b[0m\r\n");
+      this.term.write("\r\n\x1b[2m── " + label + (why ? "：" + why : "") +
+        " · 按 R " + act + " ──\x1b[0m\r\n");
     } catch (_) { }
 
     const bar = el("div", "dead-bar");
-    bar.append(el("span", "dead-msg", label));
+    bar.append(el("span", "dead-msg", label + (why ? "：" + why : "")));
     const k = el("kbd", "", "R");
     bar.append(el("span", "", "按"));
     bar.append(k);
@@ -1107,6 +1217,7 @@ class TermTab {
     this._exitDead();
     this.deadByServer = false;
     this.status = "connecting";
+    if (this.kind === "ssh" && mode !== "attach") this._showConnecting();
     updateStatusbar();
     if (mode === "attach") this.connectWs();
     else this.reconnect();
@@ -1251,6 +1362,16 @@ class TermTab {
   }
 
 
+  /* keep app.tabs / app.activeId in sync when the backend hands out a new id */
+  _setId(nid) {
+    if (!nid || nid === this.id) return;
+    const old = this.id;
+    app.tabs.delete(old);
+    this.id = nid;
+    app.tabs.set(nid, this);
+    if (app.activeId === old) app.activeId = nid;
+  }
+
   async reconnect() {
     this._exitDead();
     /* keep what the old session printed: snapshot it before tearing down */
@@ -1264,10 +1385,13 @@ class TermTab {
       this._replayPending = !!(snap && this.colorInit);
       const info = await api("POST", "/api/connect", Object.assign({ cols: this.cols, rows: this.rows }, this.params));
       const oldId = this.id;
-      this.id = info.id;
+      this._setId(info.id);
       this.title = info.title;
       this.status = info.status;
       this.deadByServer = false;
+      this._everConnected = this.status === "connected";
+      this._authAsked = false;
+      if (this.connKey) app.connPending.set(this.connKey, this);
       $(".t-title", this.chip).textContent = this.title;
       this.chip.title = this.title;
       if (this.sftp) { this.sftp.cwd = ""; this.sftp.reset(); }
@@ -1276,6 +1400,7 @@ class TermTab {
         aiPanel._refreshTabSelect();
       } catch (_) { }
       this.connectWs();
+      if (this.kind === "ssh" && this.status !== "connected") this._showConnecting();
       if (this._replay && !this._replayPending) this._writeReplay();  /* no clear happens */
     } catch (e) {
       this._replay = null; this._replayPending = false;
@@ -1342,6 +1467,8 @@ class TermTab {
     try { this.term.dispose(); } catch (_) { }
     this.pane.remove();
     if (this.sftp) { this.sftp.dispose(); this.sftp.el.remove(); }
+    if (this.connKey && app.connPending.get(this.connKey) === this) app.connPending.delete(this.connKey);
+    if (this.connKey) app.connClaim.delete(this.connKey);
     this.chip.remove();
     app.tabs.delete(this.id);
     try {
@@ -1907,13 +2034,23 @@ const aiPanel = new (class AIPanel {
 })();
 
 /* ============================ tab creation ============================ */
-async function openSsh(params) {
-  const info = await api("POST", "/api/connect", params);
+/* the backend dedupes simultaneous dials: if it hands back a tab we already
+   show, bring that one forward instead of mounting a second copy of it */
+function adoptInfo(params, info, colorInit) {
+  const live = info && info.id ? app.tabs.get(info.id) : null;
+  if (live) { live.activate(); return live; }
   const t = new TermTab(params, info);
-  t.colorInit = settings.colorShell !== false ? SSH_COLOR_INIT : null;
+  if (colorInit !== undefined) t.colorInit = colorInit;
   app.tabs.set(t.id, t);
   t.mount();
   t.activate();
+  return t;
+}
+
+async function openSsh(params) {
+  const info = await api("POST", "/api/connect", params);
+  const t = adoptInfo(params, info,
+    settings.colorShell !== false ? SSH_COLOR_INIT : null);
   /* MobaXterm-like: after connecting, switch the sidebar to the
      remote-directory browser (auto-follows the terminal cwd) */
   if ($("#sidebar").classList.contains("collapsed")) setSidebarCollapsed(false);
@@ -1923,19 +2060,11 @@ async function openSsh(params) {
 async function openLocal(shellId) {
   const params = { kind: "local", shell: shellId };
   const info = await api("POST", "/api/connect", params);
-  const t = new TermTab(params, info);
-  app.tabs.set(t.id, t);
-  t.mount();
-  t.activate();
-  return t;
+  return adoptInfo(params, info);
 }
 async function openSerial(params) {
   const info = await api("POST", "/api/connect", params);
-  const t = new TermTab(params, info);
-  app.tabs.set(t.id, t);
-  t.mount();
-  t.activate();
-  return t;
+  return adoptInfo(params, info);
 }
 
 /* ============================ SFTP panel ============================ */
@@ -2154,6 +2283,7 @@ class SftpPanel {
 
   show() {
     this.el.classList.remove("hidden");
+    if (this.tab.status !== "connected") return;   /* ssh still dialling */
     if (!this.cwd) this.load(".", false);
     this.pollCwd();
   }
@@ -2212,6 +2342,7 @@ class SftpPanel {
 
   async checkFollow(oscPath) {
     if (!this.follow || this.tab.zmodemActive) return;
+    if (this.tab.status !== "connected") return;
     let cand = oscPath || this.parsePromptCwd();
     if (!cand) return;
     if (cand.startsWith("~")) {
@@ -2234,6 +2365,7 @@ class SftpPanel {
   /* active probe: exact cwd straight from the remote shell's /proc entry */
   async pollCwd() {
     if (this._stopped || this.tab.zmodemActive) return;
+    if (this.tab.status !== "connected") return;   /* ssh still dialling */
     let r = null;
     try {
       r = await api("GET", `/api/tabs/${this.tab.id}/sftp/cwd`);
@@ -2708,7 +2840,7 @@ function renderTree() {
         it.classList.add("dragging");
       });
       it.addEventListener("dragend", () => it.classList.remove("dragging"));
-      it.addEventListener("dblclick", () => connectSession(s));
+      it.addEventListener("click", () => connectSession(s));
       it.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         showCtx(e.clientX, e.clientY, [
@@ -2732,6 +2864,28 @@ function renderTree() {
 }
 
 async function connectSession(s) {
+  const key = sshConnKey(s.kind === "serial"
+    ? { kind: "serial", serial_port: s.serial_port, baud: s.baud }
+    : { kind: "ssh", host: s.host, port: s.port || 22, username: s.username || "root" });
+  /* same target still dialling: bring that tab forward, do not dial twice */
+  const live = key && app.connPending.get(key);
+  if (live) {
+    if (app.tabs.has(live.id) && live.status === "connecting") { live.activate(); return live; }
+    app.connPending.delete(key);
+  }
+  if (key && app.connClaim.has(key)) return;   /* /api/connect already in flight */
+  /* a failed dial leaves a useless tab behind: retry that one instead of
+     piling up dead tabs while the host is still booting */
+  if (key) {
+    for (const t of app.tabs.values()) {
+      if (t.connKey === key && t.status === "closed" && !t._everConnected && t._dead) {
+        t.activate();
+        t._retryDead();
+        return t;
+      }
+    }
+  }
+  if (key) app.connClaim.add(key);
   try {
     if (s.kind === "serial") {
       return await openSerial({ kind: "serial", serial_port: s.serial_port, baud: s.baud });
@@ -2740,16 +2894,13 @@ async function connectSession(s) {
       kind: "ssh", host: s.host, port: s.port || 22, username: s.username || "root",
       password: s.password || "", key_path: s.key_path || "", passphrase: s.passphrase || "",
     };
-    if (params.password || params.key_path) return await openSsh(params);
-    /* no stored credentials: try agent/default, else prompt */
-    try {
-      return await openSsh(params);
-    } catch (e) {
-      if (/auth/i.test(String(e.message))) return await sshAuthPrompt(params, s);
-      throw e;
-    }
+    const t = await openSsh(params);
+    if (t && key) app.connPending.set(key, t);
+    return t;
   } catch (e) {
-    toast("连接失败: " + e.message, "error", 6000);
+    toast("连接失败: " + connErrorText(e.message), "error", 6000);
+  } finally {
+    if (key) app.connClaim.delete(key);
   }
 }
 
@@ -2878,6 +3029,17 @@ function sessionModal(editing, copyOf, presetGroup) {
   $(".f-auth", modal).addEventListener("change", syncFields);
   syncFields();
 
+  /* jump straight into the field the user types first (host / serial port) */
+  const focusMain = () => {
+    const kind = $(".f-kind", modal).value;
+    const input = kind === "serial" ? $(".f-comport", modal) : $(".f-host", modal);
+    if (!input || !input.offsetParent) return;
+    input.focus();
+    input.select();
+  };
+  $(".f-kind", modal).addEventListener("change", focusMain);
+  setTimeout(focusMain, 30);
+
   const collect = () => {
     const kind = $(".f-kind", modal).value;
     const obj = {
@@ -2981,13 +3143,21 @@ function parseQuick(s) {
 async function quickConnect() {
   const params = parseQuick($("#quick-input").value);
   if (!params) { toast("格式: user@host[:port]", "error"); return; }
+  const key = sshConnKey(params);
+  const live = key && app.connPending.get(key);
+  if (live && app.tabs.has(live.id) && live.status === "connecting") {
+    live.activate();
+    $("#quick-input").value = "";
+    return live;
+  }
   try {
     const t = await openSsh(params);
+    if (t && key) app.connPending.set(key, t);
     $("#quick-input").value = "";
     return t;
   } catch (e) {
     if (/auth/i.test(String(e.message))) return sshAuthPrompt(params, null);
-    toast("连接失败: " + e.message, "error", 6000);
+    toast("连接失败: " + connErrorText(e.message), "error", 6000);
   }
 }
 

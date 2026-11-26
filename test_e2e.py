@@ -107,11 +107,49 @@ async def main():
         check("serial ports list", r.status == 200, "%d ports" % len(ports))
 
         # 9. ssh connect failure path (nothing listening on 127.0.0.1:1)
+        #    the tab is returned immediately with status "connecting"; the
+        #    dial happens in the background and the failure shows up later
         r = await s.post(base + "/api/connect", json={
             "kind": "ssh", "host": "127.0.0.1", "port": 1, "username": "root"})
-        err = await r.json()
-        check("ssh failure returns json error", r.status == 502 and "error" in err,
-              str(err.get("error"))[:60])
+        info = await r.json()
+        check("ssh connect returns connecting tab",
+              r.status == 200 and info.get("status") == "connecting",
+              "%s %s" % (r.status, info.get("status")))
+        fail_tid = info.get("id")
+        # extras are rejected while the channel does not exist yet
+        r = await s.get(base + "/api/tabs/%s/monitor" % fail_tid)
+        check("monitor while connecting rejected (409)", r.status == 409,
+              "%s" % r.status)
+        closed = {}
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            r = await s.get(base + "/api/tabs/%s" % fail_tid)
+            st = await r.json()
+            if st.get("status") == "closed":
+                closed = st
+                break
+            await asyncio.sleep(0.2)
+        check("ssh failure closes the tab with a reason",
+              closed.get("status") == "closed" and
+              any(k in str(closed.get("error") or "").lower()
+                  for k in ("refused", "timed out", "timeout", "unreachable",
+                            "unable to connect")),
+              str(closed.get("error"))[:80])
+        # same target while dialling must reuse the tab, not dial twice
+        r = await s.post(base + "/api/connect", json={
+            "kind": "ssh", "host": "127.0.0.1", "port": 2, "username": "root"})
+        a = await r.json()
+        r = await s.post(base + "/api/connect", json={
+            "kind": "ssh", "host": "127.0.0.1", "port": 2, "username": "root"})
+        b = await r.json()
+        check("duplicate dial reuses the connecting tab",
+              a.get("id") == b.get("id") and a.get("status") == "connecting",
+              "%s/%s" % (a.get("id"), b.get("id")))
+        try:
+            await s.delete(base + "/api/tabs/%s" % a.get("id"))
+            await s.delete(base + "/api/tabs/%s" % fail_tid)
+        except Exception:  # noqa: BLE001
+            pass
 
         # 10. AI config save / agent ws error path / restore
         r = await s.get(base + "/api/ai/config")

@@ -1,6 +1,7 @@
 """Tab implementations: SSH / local PTY / serial, with threaded readers
 that push output to attached aiohttp websockets."""
 import asyncio
+import collections
 import threading
 import time
 
@@ -28,12 +29,37 @@ class BaseTab:
         self.websockets = set()
         self.write_lock = asyncio.Lock()
         self._thread = None
+        # output printed before the first websocket attaches (async connect):
+        # replayed on attach so the terminal does not lose the login banner
+        self._prebuf = collections.deque()
+        self._prebuf_len = 0
+        self.PREBUF_MAX = 256 * 1024
 
     # ---- output path (called from reader thread) ----
     def _emit(self, data: bytes):
         if not self.running or self.loop is None:
             return
+        if not self.websockets:
+            self._buffer(data)
+            return
         asyncio.run_coroutine_threadsafe(self.broadcast(data), self.loop)
+
+    def _buffer(self, data: bytes):
+        self._prebuf.append(data)
+        self._prebuf_len += len(data)
+        while self._prebuf_len > self.PREBUF_MAX and len(self._prebuf) > 1:
+            self._prebuf_len -= len(self._prebuf.popleft())
+
+    async def attach(self, ws):
+        """Register a websocket and replay output printed before it existed."""
+        self.websockets.add(ws)
+        chunks, self._prebuf = list(self._prebuf), collections.deque()
+        self._prebuf_len = 0
+        for c in chunks:
+            try:
+                await ws.send_bytes(c)
+            except Exception:
+                break
 
     async def broadcast(self, data: bytes):
         for ws in list(self.websockets):
@@ -73,6 +99,8 @@ class BaseTab:
     def close(self):
         self.running = False
         self.status = "closed"
+        self._prebuf.clear()
+        self._prebuf_len = 0
 
     def info(self):
         return {"id": self.id, "kind": self.kind, "title": self.title,
@@ -194,21 +222,26 @@ class SshTab(BaseTab):
             pass
         return sftp
 
+    def drop_client(self):
+        """Close the ssh client/channel without touching reader state (used by
+        a failed or abandoned background connect)."""
+        chan, self.chan = self.chan, None
+        client, self.client = self.client, None
+        for c in (chan, client):
+            try:
+                if c:
+                    c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def close(self):
         self.running = False
         self.status = "closed"
+        self._prebuf.clear()
+        self._prebuf_len = 0
         with self._sftp_lock:
             self._drop_sftp()
-        try:
-            if self.chan:
-                self.chan.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if self.client:
-                self.client.close()
-        except Exception:  # noqa: BLE001
-            pass
+        self.drop_client()
 
 
 class LocalTab(BaseTab):
@@ -318,6 +351,14 @@ class SerialTab(BaseTab):
             pass
 
 
+def _ssh_key(params):
+    """Fingerprint used to avoid dialling the same host twice in parallel."""
+    auth = "key:%s" % params.get("key_path") if params.get("key_path") else \
+        ("pw" if params.get("password") else "agent")
+    return "%s@%s:%s|%s" % (params.get("username") or "root",
+                            params.get("host"), params.get("port") or 22, auth)
+
+
 class TabManager:
     def __init__(self, loop=None):
         self.loop = loop
@@ -330,11 +371,36 @@ class TabManager:
         return tid
 
     async def open_ssh(self, params):
+        """Return the tab immediately (status "connecting") and dial in the
+        background: the UI can show the tab right away instead of waiting for
+        the ssh timeout when the host is down."""
+        key = _ssh_key(params)
+        for t in self.tabs.values():
+            if t.kind == "ssh" and t.status == "connecting" and \
+                    getattr(t, "conn_key", None) == key:
+                return t          # same target already dialling: reuse it
         tab = SshTab(self.loop, self._new_id(), params)
-        await asyncio.to_thread(tab.connect)
+        tab.conn_key = key
         self.tabs[tab.id] = tab
-        tab.start_reader()
+        threading.Thread(target=self._dial_ssh, args=(tab,), daemon=True).start()
         return tab
+
+    def _dial_ssh(self, tab):
+        try:
+            tab.connect()
+        except Exception as e:  # noqa: BLE001
+            tab.drop_client()
+            tab._finish("connect failed: %s" % e)
+            return
+        if not tab.running:                 # closed while we were dialling
+            tab.drop_client()
+            return
+        tab.start_reader()
+        try:
+            asyncio.run_coroutine_threadsafe(
+                tab.send_control({"type": "ready", "tab": tab.info()}), self.loop)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def open_local(self, params):
         tab = LocalTab(self.loop, self._new_id(), params)

@@ -143,6 +143,13 @@ body {
 .tab-chip.active::after {
   content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: var(--accent);
 }
+/* ssh still dialling: the kind icon pulses so a click visibly did something */
+.tab-chip.connecting { color: var(--fg); }
+.tab-chip.connecting .t-ico { animation: wl-pulse 1.1s ease-in-out infinite; }
+@keyframes wl-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .2; }
+}
 .tab-chip .t-title { overflow: hidden; text-overflow: ellipsis; }
 .tab-chip .t-ai { display: none; font-size: 10px; }
 .tab-chip.ai-target { color: var(--fg); }
