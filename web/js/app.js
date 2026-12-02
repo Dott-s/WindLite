@@ -289,8 +289,9 @@ function showFileEditor(info) {
       ta.scrollTop = Math.max(0, top - Math.floor(ta.clientHeight / 2));
     }
   };
-  /* select the next (dir > 0) or previous (dir < 0) match from `from` */
-  const findFrom = (from, dir) => {
+  /* select the next (dir > 0) or previous (dir < 0) match from `from`.
+     `focusEditor` is false for live typing in the find box so the caret stays there */
+  const findFrom = (from, dir, focusEditor = true) => {
     if (!q.value) { countEl.textContent = ""; return false; }
     const ms = allMatches();
     if (!ms.length) { showCount(0, 0); return false; }
@@ -304,7 +305,7 @@ function showFileEditor(info) {
       if (idx < 0) idx = ms.length - 1;
     }
     const pos = ms[idx];
-    ta.focus();
+    if (focusEditor) ta.focus();
     ta.setSelectionRange(pos, pos + q.value.length);
     scrollToPos(pos);
     showCount(idx, ms.length);
@@ -437,7 +438,7 @@ function showFileEditor(info) {
       const ms = allMatches();
       if (!q.value) countEl.textContent = "";
       else if (!ms.length) countEl.textContent = "无结果";
-      else findFrom(ms[0], 1);
+      else findFrom(ms[0], 1, false);
     });
     q.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -928,6 +929,7 @@ class TermTab {
         { label: "复制", action: () => this.copySelection(), },
         { label: "粘贴", action: () => this.paste() },
         "-",
+        ...(hasSel ? [{ label: "保存选中为宏命令", action: () => macroPanel.addFrom(this.term.getSelection()) }] : []),
         { label: "全选", action: () => this.term.selectAll() },
         { label: "清屏", action: () => this.term.clear() },
         { label: "搜索…", action: () => toggleSearch(true) },
@@ -1456,6 +1458,15 @@ class TermTab {
         toast("已粘贴", "ok", 1600);
       }
     }).catch(() => toast("无法读取剪贴板（需授权）", "error"));
+  }
+  /* send a saved macro to this terminal; newlines become Enter presses */
+  sendMacro(text, autoEnter = true) {
+    if (this.zmodemActive || !this._wsOpen()) return false;
+    const body = String(text == null ? "" : text).replace(/\r\n?/g, "\n").replace(/\n/g, "\r");
+    const payload = autoEnter ? body.replace(/\r$/, "") + "\r" : body;
+    if (payload) this.ws.send(enc.encode(payload));
+    this.term.focus();
+    return true;
   }
   close() {
     if (this.userClosed) return;
@@ -2724,6 +2735,147 @@ class SftpPanel {
   }
 }
 
+/* ============================ macro commands sidebar ============================ */
+/* Frequent commands saved on the backend (~/.windterm-lite/macros.json).
+   Click a card to type it into the active terminal, ▶ to run it with Enter. */
+const macroPanel = new (class MacroPanel {
+  constructor() {
+    this.items = [];
+    this.listEl = $("#macro-list");
+    this.searchEl = $("#macro-search");
+    this.searchEl.addEventListener("input", () => this.render());
+    $("#btn-macro-add").addEventListener("click", () => this.edit());
+    this.load();
+  }
+
+  async load() {
+    try {
+      const items = await api("GET", "/api/macros");
+      this.items = Array.isArray(items) ? items : [];
+    } catch (e) {
+      this.items = [];
+      toast("加载宏命令失败: " + e.message, "error");
+    }
+    this.render();
+  }
+
+  async save(item) {
+    try {
+      const saved = await api("POST", "/api/macros", item);
+      const i = this.items.findIndex((x) => x.id === saved.id);
+      if (i >= 0) this.items[i] = saved; else this.items.push(saved);
+      this.render();
+      toast("宏命令已保存", "ok", 1400);
+    } catch (e) { toast("保存失败: " + e.message, "error"); }
+  }
+
+  async remove(item) {
+    if (!(await confirmModal(`删除宏命令「${escHtml(item.name)}」？`))) return;
+    try {
+      await api("DELETE", "/api/macros/" + encodeURIComponent(item.id));
+      this.items = this.items.filter((x) => x.id !== item.id);
+      this.render();
+    } catch (e) { toast("删除失败: " + e.message, "error"); }
+  }
+
+  use(item, enter) {
+    const t = activeTab();
+    if (!t || typeof t.sendMacro !== "function") {
+      toast("当前没有可用终端，请先打开一个会话", "error");
+      return;
+    }
+    const withEnter = enter === undefined ? item.auto_enter !== false : enter;
+    if (!t.sendMacro(item.command, withEnter)) {
+      toast("当前标签未连接，无法发送", "error");
+      return;
+    }
+    toast((withEnter ? "已执行：" : "已填入终端：") + item.name, "ok", 1400);
+  }
+
+  addFrom(text) {
+    const cmd = String(text || "").trim();
+    if (cmd) this.edit(null, cmd);
+  }
+
+  edit(item, preset) {
+    const isNew = !item;
+    const data = item || { name: "", command: preset || "", auto_enter: true };
+    const { backdrop, modal } = openModal(`
+      <div class="modal-head"><span>${isNew ? "新建宏命令" : "编辑宏命令"}</span><button class="m-close">×</button></div>
+      <div class="modal-body">
+        <div class="form-row"><label>名称</label><input class="mm-name" placeholder="例如：查看磁盘占用" spellcheck="false"></div>
+        <div class="mm-field">
+          <label>命令（一行一条，执行时逐行发送）</label>
+          <textarea class="mm-cmd" rows="5" spellcheck="false" placeholder="df -h"></textarea>
+        </div>
+        <label class="mm-check"><input type="checkbox" class="mm-enter"> 点击命令时自动回车执行（关闭后点击只填入终端，可修改再执行）</label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn mm-cancel">取消</button>
+        <button class="btn primary mm-ok">保存</button>
+      </div>`);
+    $(".mm-name", modal).value = data.name || "";
+    const cmdEl = $(".mm-cmd", modal);
+    cmdEl.value = data.command || "";
+    $(".mm-enter", modal).checked = data.auto_enter !== false;
+    setTimeout(() => cmdEl.focus(), 50);
+    const done = () => {
+      const command = cmdEl.value.trim();
+      if (!command) { toast("命令不能为空", "error", 1600); cmdEl.focus(); return; }
+      const payload = {
+        id: item ? item.id : undefined,
+        name: $(".mm-name", modal).value.trim(),
+        command,
+        auto_enter: $(".mm-enter", modal).checked,
+      };
+      backdrop.remove();
+      this.save(payload);
+    };
+    $(".mm-ok", modal).addEventListener("click", done);
+    $(".mm-cancel", modal).addEventListener("click", () => backdrop.remove());
+    cmdEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); done(); }
+    });
+  }
+
+  render() {
+    const q = this.searchEl.value.trim().toLowerCase();
+    const items = q
+      ? this.items.filter((m) => ((m.name || "") + " " + (m.command || "")).toLowerCase().includes(q))
+      : this.items;
+    this.listEl.innerHTML = "";
+    if (!items.length) {
+      const empty = el("div", "tree-empty");
+      empty.innerHTML = q ? "没有匹配的命令"
+        : "还没有宏命令<br>点击上方 ＋ 添加常用命令<br><br>点击命令即可使用，▶ 始终执行";
+      this.listEl.append(empty);
+      return;
+    }
+    for (const item of items) {
+      const card = el("div", "macro-card");
+      card.title = (item.name || "") + "\n" + (item.command || "");
+      const head = el("div", "macro-head");
+      const name = el("span", "macro-name", item.name || "未命名命令");
+      const acts = el("span", "macro-acts");
+      const run = el("button", "macro-btn run", "▶");
+      run.title = "执行（发送并回车）";
+      run.addEventListener("click", (e) => { e.stopPropagation(); this.use(item, true); });
+      const edit = el("button", "macro-btn tool", "✎");
+      edit.title = "编辑";
+      edit.addEventListener("click", (e) => { e.stopPropagation(); this.edit(item); });
+      const del = el("button", "macro-btn tool", "×");
+      del.title = "删除";
+      del.addEventListener("click", (e) => { e.stopPropagation(); this.remove(item); });
+      acts.append(run, edit, del);
+      head.append(name, acts);
+      const cmd = el("div", "macro-cmd", String(item.command || "").replace(/\n/g, " ⏎ "));
+      card.append(head, cmd);
+      card.addEventListener("click", () => this.use(item));
+      this.listEl.append(card);
+    }
+  }
+})();
+
 /* ============================ sessions sidebar ============================ */
 async function loadSessions() {
   try {
@@ -3521,6 +3673,7 @@ function setSideTab(name) {
   $$(".side-tab").forEach((b) => b.classList.toggle("active", b.dataset.side === name));
   $("#side-sessions").classList.toggle("hidden", name !== "sessions");
   $("#side-files").classList.toggle("hidden", name !== "files");
+  $("#side-macros").classList.toggle("hidden", name !== "macros");
   if (name === "files") {
     refreshSideFiles();
     /* clicking the 目录 tab again is an explicit "try the SFTP again" */

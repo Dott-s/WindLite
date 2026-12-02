@@ -20,6 +20,7 @@ a = Analysis(
     datas=datas,
     hiddenimports=[
         "aiohttp.web",
+        "backend.macros",
         "pystray._win32",
         "serial.tools.list_ports",
         "PIL.Image",

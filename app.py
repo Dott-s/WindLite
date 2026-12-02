@@ -54,6 +54,7 @@ from aiohttp import web
 
 _prof("aiohttp imported")
 
+from backend.macros import MacroStore
 from backend.store import SessionStore
 from backend.tabs import TabManager
 from backend import ai as aimod
@@ -84,6 +85,7 @@ STATE_FILE = Path.home() / ".windterm-lite" / "runtime.json"
 RESIDENT = ("--resident" in sys.argv) or bool(os.environ.get("WLITE_RESIDENT"))
 
 store = SessionStore()
+macro_store = MacroStore()
 
 
 # --------------------------------------------------------------------------
@@ -124,6 +126,26 @@ async def sessions_save(request):
 
 async def sessions_delete(request):
     store.delete(request.match_info["sid"])
+    return web.json_response({"ok": True})
+
+
+# --------------------------------------------------------------------------
+# API: command macros (sidebar 宏命令)
+
+async def macros_list(request):
+    return web.json_response(macro_store.list())
+
+
+async def macros_save(request):
+    data = await body_json(request)
+    try:
+        return web.json_response(macro_store.save(data))
+    except ValueError as e:
+        return json_error(e)
+
+
+async def macros_delete(request):
+    macro_store.delete(request.match_info["mid"])
     return web.json_response({"ok": True})
 
 
@@ -1165,6 +1187,9 @@ def make_app(port):
     app.router.add_get("/api/sessions", sessions_list)
     app.router.add_post("/api/sessions", sessions_save)
     app.router.add_delete("/api/sessions/{sid}", sessions_delete)
+    app.router.add_get("/api/macros", macros_list)
+    app.router.add_post("/api/macros", macros_save)
+    app.router.add_delete("/api/macros/{mid}", macros_delete)
 
     app.router.add_post("/api/connect", connect)
     app.router.add_get("/api/tabs", tab_list)

@@ -99,6 +99,44 @@ body {
   text-align: center; color: var(--fg-dim); font-size: 12px; padding: 16px; line-height: 2;
 }
 #side-files-empty.hidden { display: none; }
+
+/* ---------- sidebar macro commands (便签 / 常用命令) ---------- */
+#side-macros { min-height: 0; }
+#macro-list { flex: 1; overflow-y: auto; min-height: 0; padding: 2px 8px 10px; }
+.macro-card {
+  padding: 7px 8px; margin-top: 3px; border-radius: 5px; cursor: pointer;
+  border: 1px solid transparent;
+}
+.macro-card:hover { background: var(--hover); border-color: var(--border); }
+.macro-head { display: flex; align-items: center; gap: 6px; }
+.macro-name {
+  flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.macro-acts { display: flex; gap: 1px; flex-shrink: 0; }
+.macro-btn {
+  background: none; border: none; color: var(--fg-dim); cursor: pointer;
+  font-size: 12px; line-height: 1; padding: 3px 4px; border-radius: 3px;
+}
+.macro-btn:hover { color: var(--fg); background: var(--bg3); }
+.macro-btn.run { color: var(--accent); font-size: 11px; }
+.macro-btn.tool { opacity: 0; transition: opacity .12s; }
+.macro-card:hover .macro-btn.tool,
+.macro-card:focus-within .macro-btn.tool { opacity: 1; }
+.macro-cmd {
+  margin-top: 2px; color: var(--fg-dim); font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.mm-field { margin-bottom: 10px; }
+.mm-field > label { display: block; color: var(--fg-dim); font-size: 12.5px; margin-bottom: 5px; }
+.mm-field textarea {
+  width: 100%; box-sizing: border-box; background: var(--bg3); border: 1px solid var(--border);
+  color: var(--fg); border-radius: 4px; padding: 7px 8px; resize: vertical; outline: none;
+  font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; line-height: 1.55;
+}
+.mm-field textarea:focus { border-color: var(--accent); }
+.mm-check { display: flex; align-items: center; gap: 6px; color: var(--fg-dim); font-size: 12px; cursor: pointer; }
+.mm-check input { width: 13px; height: 13px; margin: 0; accent-color: var(--accent); }
 .tree-group { margin-top: 4px; }
 .tree-group-head {
   display: flex; align-items: center; gap: 4px; padding: 4px 6px;

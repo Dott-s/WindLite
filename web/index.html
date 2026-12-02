@@ -17,6 +17,7 @@
     <div class="side-tabs">
       <button class="side-tab active" data-side="sessions" title="连接历史 / 会话">🕘 历史</button>
       <button class="side-tab" data-side="files" title="远程目录（跟随终端）">📁 目录</button>
+      <button class="side-tab" data-side="macros" title="便签：保存常用命令，点击直接使用">⚡ 宏命令</button>
     </div>
     <div class="side-pane" id="side-sessions">
       <div class="quick">
@@ -31,6 +32,13 @@
     <div class="side-pane hidden" id="side-files">
       <div id="side-files-host"></div>
       <div id="side-files-empty">当前标签不是 SSH 会话<br>连接 SSH 后自动显示远程目录</div>
+    </div>
+    <div class="side-pane hidden" id="side-macros">
+      <div class="quick macro-search">
+        <input id="macro-search" placeholder="搜索常用命令…" spellcheck="false">
+        <button id="btn-macro-add" title="添加宏命令">＋</button>
+      </div>
+      <div id="macro-list"></div>
     </div>
     <div id="sidebar-resize" title="左右拖动调整宽度"></div>
   </aside>
