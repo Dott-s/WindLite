@@ -17,6 +17,9 @@ import time
 from pathlib import Path
 
 STATE_FILE = Path.home() / ".windterm-lite" / "runtime.json"
+# keep in sync with app.DEFAULT_PORT: the fallback probe below is what makes
+# --quit work when runtime.json was removed (crash, cleanup, smoke test, ...)
+DEFAULT_PORT = 11833
 
 
 def ping(port, timeout=1.2):
@@ -36,8 +39,12 @@ def running_port():
     try:
         port = int(json.loads(STATE_FILE.read_text(encoding="utf-8")).get("port", 0))
     except Exception:  # noqa: BLE001
-        return 0
-    return port if (port and ping(port)) else 0
+        port = 0
+    if port and ping(port):
+        return port
+    # state file missing / stale (the instance may still be up): the server
+    # prefers DEFAULT_PORT, so probe it before giving up
+    return DEFAULT_PORT if ping(DEFAULT_PORT, 0.4) else 0
 
 
 def find_edge():

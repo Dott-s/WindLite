@@ -146,6 +146,12 @@ Step "[2/3] Smoke test (start, /api/ping, --quit)"
 $env:WLITE_NO_WINDOW = "1"
 $env:WLITE_NO_TRAY = "1"
 $state = Join-Path $env:USERPROFILE ".windterm-lite\runtime.json"
+# the person building may have WindLite running right now: keep their state file
+$stateBak = $null
+if (Test-Path $state) {
+    $stateBak = "$state.bak"
+    Copy-Item $state $stateBak -Force
+}
 Remove-Item $state -ErrorAction SilentlyContinue
 $p = Start-Process $exe -ArgumentList "--resident" -PassThru
 $ok = $false
@@ -166,7 +172,12 @@ if ($r.Content -notmatch "WindLite") { throw "smoke test failed: index.html not 
 & $exe --quit | Out-Null
 Start-Sleep -Milliseconds 800
 if (-not $p.HasExited) { $p.Kill() }
+# restore the running instance's state file (and undo a stale leftover)
 Remove-Item $state -ErrorAction SilentlyContinue
+if ($stateBak) {
+    Move-Item $stateBak $state -Force
+    Remove-Item $stateBak -ErrorAction SilentlyContinue
+}
 Write-Host "     smoke ok" -ForegroundColor Green
 
 if (-not (Test-Path $Iscc)) { throw "Inno Setup compiler not found: $Iscc" }
