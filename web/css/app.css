@@ -197,6 +197,9 @@ body {
   color: var(--fg-dim); font-size: 13px;
 }
 .tab-chip .t-close:hover { background: var(--danger); color: #fff; }
+/* dragging a chip to reorder tabs: dim it while it slides along the bar */
+.tab-chip.dragging { opacity: .45; }
+.tab-chip.dragging .t-close { visibility: hidden; }
 .tabbar-actions { display: flex; gap: 2px; }
 .tabbar-actions button, .icon-btn {
   background: none; border: none; color: var(--fg-dim); font-size: 14px;

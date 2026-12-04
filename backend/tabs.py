@@ -34,6 +34,11 @@ class BaseTab:
         self._prebuf = collections.deque()
         self._prebuf_len = 0
         self.PREBUF_MAX = 256 * 1024
+        # in-flight broadcast() tasks: _finish() waits for them so the client
+        # sees the tail output BEFORE the "closed" control message (otherwise
+        # the front-end prints its disconnect banner in between and escape
+        # sequences from the tail interleave with it)
+        self._pending_sends = collections.deque()
 
     # ---- output path (called from reader thread) ----
     def _emit(self, data: bytes):
@@ -42,7 +47,10 @@ class BaseTab:
         if not self.websockets:
             self._buffer(data)
             return
-        asyncio.run_coroutine_threadsafe(self.broadcast(data), self.loop)
+        fut = asyncio.run_coroutine_threadsafe(self.broadcast(data), self.loop)
+        self._pending_sends.append(fut)
+        while self._pending_sends and self._pending_sends[0].done():
+            self._pending_sends.popleft()
 
     def _buffer(self, data: bytes):
         self._prebuf.append(data)
@@ -81,6 +89,15 @@ class BaseTab:
         self.running = False
         self.status = "closed"
         self.error = str(error) if error else None
+        # let the already-queued output tasks finish first (capped, so a stuck
+        # websocket can never block the reader thread forever)
+        deadline = time.monotonic() + 1.0
+        while self._pending_sends and time.monotonic() < deadline:
+            fut = self._pending_sends.popleft()
+            try:
+                fut.result(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception:  # noqa: BLE001
+                pass
         asyncio.run_coroutine_threadsafe(
             self.send_control({"type": "closed", "error": self.error}), self.loop
         )

@@ -569,6 +569,50 @@ const app = {
 };
 function activeTab() { return app.tabs.get(app.activeId); }
 
+/* ---- drag a tab chip left/right to reorder the tabs ---- */
+function initTabDrag(tab) {
+  const chip = tab.chip;
+  const bar = $("#tabs");
+  chip.draggable = true;
+  chip.addEventListener("dragstart", (e) => {
+    /* never start a drag from the close button */
+    if (e.target.classList && e.target.classList.contains("t-close")) { e.preventDefault(); return; }
+    chip.classList.add("dragging");
+    try {
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setData("text/plain", "wl-tab-reorder");
+    } catch (_) { }
+  });
+  chip.addEventListener("dragend", () => {
+    chip.classList.remove("dragging");
+    syncTabOrder();
+  });
+  bar.addEventListener("dragover", (e) => {
+    if (!chip.classList.contains("dragging")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    const others = $$(".tab-chip").filter((c) => c !== chip);
+    let ref = null;
+    for (const c of others) {
+      const r = c.getBoundingClientRect();
+      if (e.clientX < r.left + r.width / 2) { ref = c; break; }
+    }
+    /* the chip itself slides to the drop position while dragging */
+    if (chip.nextElementSibling !== ref) bar.insertBefore(chip, ref);
+  });
+  bar.addEventListener("drop", (e) => {
+    if (chip.classList.contains("dragging")) e.preventDefault();
+  });
+}
+
+/* the chip order in the DOM is the source of truth: rebuild app.tabs */
+function syncTabOrder() {
+  const byChip = new Map([...app.tabs.values()].map((t) => [t.chip, t]));
+  const ordered = [...$("#tabs").querySelectorAll(".tab-chip")]
+    .map((c) => byChip.get(c)).filter(Boolean);
+  for (const t of ordered) { app.tabs.delete(t.id); app.tabs.set(t.id, t); }
+}
+
 /* ============================ transfer manager ============================ */
 const transfers = new (class TransferManager {
   constructor() {
@@ -1034,6 +1078,7 @@ class TermTab {
     this.chip.append(x);
     this.chip.addEventListener("click", () => this.activate());
     this.chip.addEventListener("mousedown", (e) => { if (e.button === 1) { e.preventDefault(); this.close(); } });
+    initTabDrag(this);
     $("#tabs").append(this.chip);
     try { aiPanel._refreshTabSelect(); } catch (_) { /* aiPanel not ready yet */ }
 
@@ -1460,6 +1505,12 @@ class TermTab {
     /* keep what the old session printed: snapshot it before tearing down */
     let snap = "";
     try { snap = this.snapshotAnsi(); } catch (_) { snap = ""; }
+    /* wipe the viewport but keep the scrollback: a freshly reconnected guest
+       (BMC/SOL login banner, BIOS console…) redraws itself with absolute
+       cursor positioning and assumes an empty screen - leftovers from the
+       dead session would interleave with its banner.  (\x1b[2J only clears
+       the viewport; term.clear() would wipe the scrollback too.) */
+    try { this.term.write("\x1b[H\x1b[2J"); } catch (_) { }
     try { await api("DELETE", `/api/tabs/${this.id}`); } catch (_) { }
     try {
       this.colorInit = (this.kind === "ssh" && settings.colorShell !== false) ? SSH_COLOR_INIT : null;
