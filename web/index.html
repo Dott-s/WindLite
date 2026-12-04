@@ -51,6 +51,7 @@
         <button id="btn-monitor" title="服务器监控">📊</button>
         <button id="btn-transfers" title="文件传输">⇵<span class="tr-badge hidden">0</span></button>
         <button id="btn-ai" title="AI 助手">🤖</button>
+        <button id="btn-savelog" title="保存终端输出到文件 (Ctrl+Shift+S)">💾</button>
         <button id="btn-search" title="搜索 (Ctrl+Shift+F)">🔍</button>
         <button id="btn-settings" title="设置">⚙</button>
       </div>
@@ -111,6 +112,8 @@
     </div>
     <div id="searchbar" class="hidden">
       <input id="search-input" placeholder="搜索终端内容…" spellcheck="false">
+      <span id="search-count"></span>
+      <button id="search-case" class="search-toggle" title="区分大小写">Aa</button>
       <button id="search-prev" title="上一个">▲</button>
       <button id="search-next" title="下一个">▼</button>
       <button id="search-close" title="关闭">×</button>

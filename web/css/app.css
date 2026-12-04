@@ -604,6 +604,12 @@ body {
   background: none; border: none; color: var(--fg-dim); cursor: pointer; padding: 2px 6px; border-radius: 3px;
 }
 #searchbar button:hover { background: var(--hover); color: var(--fg); }
+#searchbar button.search-toggle.active { color: var(--accent); background: var(--hover); }
+#search-count {
+  align-self: center; min-width: 46px; text-align: center; font-size: 11px;
+  color: var(--fg-dim); font-variant-numeric: tabular-nums; user-select: none;
+}
+#search-count.none { color: var(--danger); }
 
 .modal-subtitle, .st-sub {
   font-size: 12px; color: var(--accent); margin: 10px 0 8px; font-weight: 600;

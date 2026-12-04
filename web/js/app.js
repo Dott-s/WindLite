@@ -491,10 +491,17 @@ window.addEventListener("blur", hideCtx);
 const DEFAULT_SETTINGS = {
   fontSize: 14,
   fontFamily: "'Cascadia Mono', Consolas, 'Courier New', monospace",
-  scrollback: 2000,
+  /* BIOS / SOL consoles print hundreds of lines per second; the old 2000
+     line buffer only held a few seconds of a POST log, so the beginning of
+     the log scrolled away. */
+  scrollback: 20000,
   theme: "dark",
   colorShell: true,
+  /* some serial/BIOS consoles emit a bare LF: without this the next line
+     starts in the middle of the screen ("staircase" output) */
+  convertEol: true,
 };
+const SETTINGS_VERSION = 2;
 const XTERM_THEMES = {
   dark: {
     background: "#16181d", foreground: "#cfd3da", cursor: "#e8e9ec", cursorAccent: "#16181d",
@@ -536,10 +543,20 @@ const SSH_INIT_MARK = "\x1b]777;WLINIT-DONE\x07";
 function loadSettings() {
   let s = {};
   try { s = JSON.parse(localStorage.getItem("windlite.settings") || "{}"); } catch (_) { }
-  return Object.assign({}, DEFAULT_SETTINGS, s);
+  const merged = Object.assign({}, DEFAULT_SETTINGS, s);
+  /* one-shot upgrade: everybody who never touched the setting is still on the
+     old 2000-line default, which is what made long logs scroll away */
+  if (!(s.v >= SETTINGS_VERSION)) {
+    if (!(merged.scrollback > 2000)) merged.scrollback = DEFAULT_SETTINGS.scrollback;
+    merged.v = SETTINGS_VERSION;
+  }
+  return merged;
 }
 const settings = loadSettings();
-function saveSettings() { localStorage.setItem("windlite.settings", JSON.stringify(settings)); }
+function saveSettings() {
+  settings.v = SETTINGS_VERSION;
+  localStorage.setItem("windlite.settings", JSON.stringify(settings));
+}
 
 /* ============================ app state ============================ */
 const app = {
@@ -814,6 +831,13 @@ class TermTab {
     this._replayPending = false; /* waiting for SSH_INIT_MARK in the stream */
     this._replayBuf = null;
     this._replayTimer = null;
+    /* Raw bytes seen by the terminal.  xterm only keeps `scrollback` lines,
+       so a noisy serial/BIOS console eventually pushes the start of the log
+       out of the buffer.  This copy is what "save log" writes, and it is
+       capped so a boot loop cannot eat unlimited memory. */
+    this._transcript = [];
+    this._transcriptLen = 0;
+    this.TRANSCRIPT_MAX = 16 * 1024 * 1024;
   }
 
   mount() {
@@ -841,7 +865,8 @@ class TermTab {
       scrollback: settings.scrollback,
       theme: XTERM_THEMES[settings.theme] || XTERM_THEMES.dark,
       cursorBlink: true,
-      convertEol: false,
+      convertEol: settings.convertEol !== false,
+      allowProposedApi: true, /* search addon decorations need the proposed API */
     });
     this.term.open(termHost);
     this.fitAddon = new FitAddon.FitAddon();
@@ -849,6 +874,10 @@ class TermTab {
     this.term.loadAddon(new WebLinksAddon.WebLinksAddon());
     this.searchAddon = new SearchAddon.SearchAddon();
     this.term.loadAddon(this.searchAddon);
+    this._searchSub = this.searchAddon.onDidChangeResults(({ resultIndex, resultCount }) => {
+      if (activeTab() !== this) return;
+      updateSearchCount(resultIndex, resultCount, $("#search-input").value);
+    });
     try {
       this.term.loadAddon(new WebglAddon.WebglAddon());
     } catch (_) { /* canvas fallback */ }
@@ -887,6 +916,12 @@ class TermTab {
         return false;
       }
       if (ctrl && ev.shiftKey && (ev.key === "F" || ev.key === "f")) { toggleSearch(true); return false; }
+      if (ctrl && ev.shiftKey && (ev.key === "S" || ev.key === "s")) {
+        ev.preventDefault(); ev.stopPropagation(); saveTerminalLog(); return false;
+      }
+      if (ctrl && ev.shiftKey && (ev.key === "R" || ev.key === "r")) {
+        ev.preventDefault(); ev.stopPropagation(); this.resetDisplay(); return false;
+      }
       if (ctrl && !ev.shiftKey && (ev.key === "w" || ev.key === "W")) { this.close(); return false; }
       if (ctrl && (ev.key === "=" || ev.key === "+")) { bumpFont(1); return false; }
       if (ctrl && ev.key === "-") { bumpFont(-1); return false; }
@@ -897,6 +932,7 @@ class TermTab {
     /* ---- zmodem sentry (scans all output) ---- */
     this.sentry = new Zmodem.Sentry({
       to_terminal: (octets) => {
+        try { this._captureOutput(new Uint8Array(octets)); } catch (_) { }
         this.term.write(new Uint8Array(octets));
         if (this.kind === "ssh") this.sftpFollowSoon();
       },
@@ -932,6 +968,9 @@ class TermTab {
         ...(hasSel ? [{ label: "保存选中为宏命令", action: () => macroPanel.addFrom(this.term.getSelection()) }] : []),
         { label: "全选", action: () => this.term.selectAll() },
         { label: "清屏", action: () => this.term.clear() },
+        { label: "重置终端显示（修复乱码/错位）", action: () => this.resetDisplay() },
+        "-",
+        { label: "保存终端输出到文件…", action: () => saveTerminalLog() },
         { label: "搜索…", action: () => toggleSearch(true) },
       ]);
     });
@@ -1172,6 +1211,10 @@ class TermTab {
     this._dead = true;
     this._deadMode = mode;
     this.hideOverlay();
+    /* a guest program (ipmitool SOL, BIOS setup, vim…) may have left the
+       terminal in an alternate screen or with hidden cursor: restore before
+       printing the disconnect banner so the last output stays readable. */
+    this._restoreTerminalState();
     const label = labelOverride || (mode === "attach"
       ? "连接已断开"
       : (this.kind === "local" ? "进程已退出" : "会话已结束"));
@@ -1233,6 +1276,44 @@ class TermTab {
       this._deadKey = null;
     }
     if (this.deadBar) { this.deadBar.remove(); this.deadBar = null; }
+  }
+
+  /* ---- full-session transcript (independent of xterm scrollback) ---- */
+  _captureOutput(bytes) {
+    if (!bytes || !bytes.length) return;
+    const copy = new Uint8Array(bytes.length);
+    copy.set(bytes);
+    this._transcript.push(copy);
+    this._transcriptLen += copy.length;
+    while (this._transcriptLen > this.TRANSCRIPT_MAX && this._transcript.length > 1) {
+      this._transcriptLen -= this._transcript.shift().length;
+    }
+  }
+
+  getTranscriptText() {
+    if (!this._transcriptLen) return "";
+    const all = new Uint8Array(this._transcriptLen);
+    let off = 0;
+    for (const c of this._transcript) { all.set(c, off); off += c.length; }
+    let raw = "";
+    try { raw = new TextDecoder("utf-8", { fatal: false }).decode(all); } catch (_) { raw = ""; }
+    return terminalLogText(raw);
+  }
+
+  /* Leave whichever alternate screen / scroll region / keypad mode the guest
+     program used, otherwise a BIOS/SOL tool that exits without restoring the
+     terminal leaves the shell prompt garbled ("display abnormal"). */
+  _restoreTerminalState() {
+    try {
+      this.term.write("\x1b[?1049l\x1b[?47l\x1b[?1047l\x1b[?6l\x1b[?7h\x1b[?25h\x1b[4l\x1b[0m\x1b[?1l\x1b>");
+    } catch (_) { }
+  }
+
+  resetDisplay() {
+    this._restoreTerminalState();
+    try { this.term.write("\r\n"); } catch (_) { }
+    toast("已重置终端显示", "ok", 1500);
+    try { this.term.focus(); } catch (_) { }
   }
 
   /* ---- reconnect history: keep what the previous session printed ---- */
@@ -1441,6 +1522,15 @@ class TermTab {
     refreshSideFiles();
     monitor.refresh();
     updateStatusbar();
+    /* search bar is open: move the search to this tab (clear old highlights) */
+    if (!$("#searchbar").classList.contains("hidden")) {
+      for (const o of app.tabs.values()) {
+        if (o !== this && o.searchAddon) { try { o.searchAddon.clearDecorations(); } catch (_) { } }
+      }
+      if ($("#search-input").value) {
+        setTimeout(() => { if (app.activeId === this.id) doSearch(false); }, 60);
+      }
+    }
   }
   copySelection() {
     const sel = this.term.getSelection();
@@ -3313,24 +3403,188 @@ async function quickConnect() {
   }
 }
 
-/* ============================ search ============================ */
-function toggleSearch(show) {
-  const bar = $("#searchbar");
-  if (show === undefined) show = bar.classList.contains("hidden");
-  bar.classList.toggle("hidden", !show);
-  if (show) { $("#search-input").focus(); $("#search-input").select(); }
+/* ============================ save terminal log ============================ */
+/* Turn raw terminal bytes into a normal text log: drop escape sequences and
+   replay CR/backspace the way a screen would, so redrawn prompt lines and
+   progress bars collapse into their final on-screen text. */
+function terminalLogText(raw) {
+  let s = String(raw || "");
+  const lines = [];
+  let cur = [], col = 0;
+  const push = () => { lines.push(cur.join("")); cur = []; col = 0; };
+  const ensure = (len) => { while (cur.length < len) cur.push(" "); };
+  const isFinal = (c) => c >= "@" && c <= "~";
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === "\x1b") {
+      const c1 = s[i + 1];
+      if (c1 === "[") {
+        /* CSI: collect parameter/intermediate bytes up to the final byte */
+        let j = i + 2, params = "";
+        while (j < n && !isFinal(s[j])) { params += s[j]; j++; }
+        if (j >= n) break;
+        const fin = s[j];
+        const nums = params.replace(/[?>!<=]/g, "").split(";").map((x) => (x.trim() === "" ? 0 : parseInt(x, 10) || 0));
+        const p1 = nums[0] || 1, p2 = nums.length > 1 ? (nums[1] || 1) : 1;
+        if (fin === "K") {
+          /* EL: 0 = cursor..end, 1 = start..cursor, 2 = whole line */
+          if ((nums[0] || 0) === 0) cur.length = Math.min(cur.length, col);
+          else if ((nums[0] || 0) === 1) { ensure(col); for (let k = 0; k < col; k++) cur[k] = " "; }
+          else cur = [];
+        } else if (fin === "C") { col += p1; }              /* CUF right */
+        else if (fin === "D") { col = Math.max(0, col - p1); } /* CUB left */
+        else if (fin === "G" || fin === "`") { col = Math.max(0, p1 - 1); } /* CHA/HPA column */
+        else if (fin === "H" || fin === "f") {
+          /* CUP: PSReadLine (and conpty in general) redraw the current input
+             line by absolute cursor addressing, so replay it on this line:
+             keep the row, take the column. */
+          col = Math.max(0, p2 - 1);
+        } else if (fin === "X") {                            /* ECH erase n chars */
+          ensure(col + p1); for (let k = col; k < col + p1; k++) cur[k] = " ";
+        } else if (fin === "P") {                            /* DCH delete n chars */
+          if (cur.length > col) cur.splice(col, p1); else ensure(col);
+        } else if (fin === "@") {                            /* ICH insert n blanks */
+          ensure(col); for (let k = 0; k < p1; k++) cur.splice(col, 0, " ");
+        } else if (fin === "J") {
+          /* ED: 0 = cursor..screen end, 1 = start..cursor, 2/3 = clear screen */
+          if ((nums[0] || 0) === 0) cur.length = Math.min(cur.length, col);
+          else if ((nums[0] || 0) >= 2 && cur.join("").trim() !== "") push();
+        }
+        /* SGR colours, mode set/reset and the rest: invisible in a log */
+        i = j + 1;
+      } else if (c1 === "]") {
+        /* OSC (window title, shell integration): skip to BEL or ST */
+        let j = i + 2;
+        while (j < n && s[j] !== "\x07" && !(s[j] === "\x1b" && s[j + 1] === "\\")) j++;
+        i = s[j] === "\x07" ? j + 1 : Math.min(n, j + 2);
+      } else if (c1 === "P" || c1 === "X" || c1 === "^" || c1 === "_") {
+        /* DCS/SOS/PM/APC: skip to ST */
+        let j = i + 2;
+        while (j < n && !(s[j] === "\x1b" && s[j + 1] === "\\")) j++;
+        i = Math.min(n, j + 2);
+      } else if (c1 === "(" || c1 === ")" || c1 === "*" || c1 === "+" || c1 === "#" || c1 === "%") {
+        i += 3;
+      } else {
+        i += 2; /* ESC 7/8, ESC M, ESC > ... : ignore */
+      }
+      continue;
+    }
+    if (ch === "\r") { col = 0; }
+    else if (ch === "\n") { push(); }
+    else if (ch === "\b") { col = Math.max(0, col - 1); }
+    else if (ch === "\t") { col = (Math.floor(col / 8) + 1) * 8; ensure(col); }
+    else if (ch < " " || ch === "\x7f") { /* other control chars: drop */ }
+    else if (col < cur.length) { cur[col] = ch; col++; }
+    else { ensure(col); cur.push(ch); col++; }
+    i++;
+  }
+  push();
+  return lines.map((l) => l.replace(/[ \t]+$/, "")).join("\n").replace(/\n{3,}/g, "\n\n");
 }
-function doSearch(backwards) {
+
+function logFileName(title) {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  const base = String(title || "terminal").replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_").trim().slice(0, 48) || "terminal";
+  return `${base}-${stamp}.log`;
+}
+
+async function saveTerminalLog() {
   const t = activeTab();
-  if (!t) return;
-  const q = $("#search-input").value;
-  if (!q) return;
-  const opts = {
+  if (!t || !t.term) { toast("当前没有可保存的终端", "info"); return; }
+  let body = "";
+  try { body = t.getTranscriptText(); } catch (_) { body = ""; }
+  /* fall back to what is still in xterm if the transcript is empty */
+  if (!body.trim()) {
+    try { body = terminalLogText(t.snapshotAnsi(settings.scrollback)); } catch (_) { body = ""; }
+  }
+  if (!body.trim()) { toast("当前终端还没有输出", "info"); return; }
+  const head =
+    "# WindLite 终端日志\r\n" +
+    "# 标签: " + (t.title || "") + "\r\n" +
+    "# 保存时间: " + new Date().toLocaleString() + "\r\n" +
+    "# 说明: 已去除 ANSI 颜色/控制字符，包含本会话完整输出\r\n" +
+    "# " + "-".repeat(64) + "\r\n\r\n";
+  const text = "\ufeff" + head + body.replace(/\n/g, "\r\n");
+  const name = logFileName(t.title);
+  try {
+    if (window.showSaveFilePicker) {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: name,
+        types: [{ description: "日志文件", accept: { "text/plain": [".log", ".txt"] } }],
+      });
+      const w = await handle.createWritable();
+      await w.write(text);
+      await w.close();
+      toast("已保存: " + handle.name, "ok", 4000);
+      return;
+    }
+  } catch (e) {
+    if (e && e.name === "AbortError") return;    /* user cancelled */
+    /* any other picker error: fall through to a normal download */
+  }
+  try {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast("已保存: " + name, "ok", 4000);
+  } catch (e) {
+    toast("保存失败: " + (e.message || e), "error");
+  }
+}
+
+/* ============================ search ============================ */
+let searchCaseSensitive = localStorage.getItem("windlite.searchCase") === "1";
+
+function searchOptions() {
+  return {
+    caseSensitive: searchCaseSensitive,
     decorations: {
       matchBackground: "#e5c07b55", activeMatchBackground: "#e5534b88",
       matchOverviewRuler: "#e5c07bcc", activeMatchColorOverviewRuler: "#e5534bcc",
     },
   };
+}
+
+function updateSearchCount(resultIndex, resultCount, query) {
+  const el = $("#search-count");
+  if (!el) return;
+  const has = !!String(query || "").length;
+  if (!has) { el.textContent = ""; el.classList.remove("none"); return; }
+  if (!resultCount) { el.textContent = "0/0"; el.classList.add("none"); return; }
+  el.classList.remove("none");
+  el.textContent = (resultIndex >= 0 ? resultIndex + 1 : "?") + "/" + resultCount;
+}
+
+function clearSearchDecorations() {
+  const t = activeTab();
+  if (t && t.searchAddon) { try { t.searchAddon.clearDecorations(); } catch (_) { } }
+  updateSearchCount(0, 0, "");
+}
+
+function toggleSearch(show) {
+  const bar = $("#searchbar");
+  if (show === undefined) show = bar.classList.contains("hidden");
+  bar.classList.toggle("hidden", !show);
+  if (show) {
+    $("#search-case").classList.toggle("active", searchCaseSensitive);
+    $("#search-input").focus();
+    $("#search-input").select();
+  } else {
+    clearSearchDecorations();
+  }
+}
+function doSearch(backwards) {
+  const t = activeTab();
+  if (!t || !t.searchAddon) return;
+  const q = $("#search-input").value;
+  if (!q) { clearSearchDecorations(); return; }
+  const opts = searchOptions();
   try {
     if (backwards) t.searchAddon.findPrevious(q, opts);
     else t.searchAddon.findNext(q, opts);
@@ -3358,14 +3612,16 @@ function settingsModal() {
       <div class="st-sub">终端</div>
       <div class="form-row"><label>字号</label><input type="number" class="st-font" min="8" max="32" value="${settings.fontSize}"></div>
       <div class="form-row"><label>字体</label><input class="st-family" value="${settings.fontFamily.replace(/"/g, "&quot;")}"></div>
-      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="30000" step="100" value="${settings.scrollback}"></div>
+      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="200000" step="100" value="${settings.scrollback}"></div>
       <div class="form-row"><label>主题</label>
         <select class="st-theme">
           <option value="dark" ${settings.theme === "dark" ? "selected" : ""}>深色</option>
           <option value="light" ${settings.theme === "light" ? "selected" : ""}>浅色</option>
         </select></div>
       <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">SSH 彩色 shell（Ubuntu 风格提示符 / ls / grep）</label></div>
+      <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">裸 LF 自动换行（串口 / BIOS 日志不再“阶梯”错行）</label></div>
       <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
+      <div class="form-hint">串口 / BIOS 长日志：回滚行数越大能回看越多（默认 20000）；用 💾 或 Ctrl+Shift+S 可把本会话<b>完整输出</b>（不受回滚行数限制）保存为日志文件。</div>
 
       <div class="st-sub">AI 助手</div>
       <div class="ai-api-fields">
@@ -3401,7 +3657,9 @@ function settingsModal() {
         <table class="help-table">
           <tr><td>Ctrl+Shift+T</td><td>新建本地终端标签</td></tr>
           <tr><td>Ctrl+Shift+N</td><td>新建 SSH 会话</td></tr>
-          <tr><td>Ctrl+Shift+F</td><td>终端内搜索</td></tr>
+          <tr><td>Ctrl+Shift+F</td><td>终端内搜索（支持区分大小写 / 匹配计数）</td></tr>
+          <tr><td>Ctrl+Shift+S</td><td>保存当前终端完整输出到日志文件</td></tr>
+          <tr><td>Ctrl+Shift+R</td><td>重置终端显示（修复乱码 / 错位 / 备用屏残留）</td></tr>
           <tr><td>Ctrl+W</td><td>关闭当前标签</td></tr>
           <tr><td>R（会话结束后）</td><td>重连 / 重新附加（其它按键无反应）</td></tr>
           <tr><td>Ctrl+Shift+C / V</td><td>复制 / 粘贴</td></tr>
@@ -3588,9 +3846,10 @@ function settingsModal() {
     $(".st-ok", modal).addEventListener("click", async () => {
       settings.fontSize = Math.max(8, Math.min(32, parseInt($(".st-font", modal).value) || 14));
       settings.fontFamily = $(".st-family", modal).value.trim() || DEFAULT_SETTINGS.fontFamily;
-      settings.scrollback = Math.max(100, Math.min(30000, parseInt($(".st-scroll", modal).value) || 2000));
+      settings.scrollback = Math.max(100, Math.min(200000, parseInt($(".st-scroll", modal).value) || 20000));
       settings.theme = $(".st-theme", modal).value;
       settings.colorShell = $(".st-color", modal).checked;
+      settings.convertEol = $(".st-convert", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
       for (const t of app.tabs.values()) {
@@ -3598,6 +3857,7 @@ function settingsModal() {
           t.term.options.fontSize = settings.fontSize;
           t.term.options.fontFamily = settings.fontFamily;
           t.term.options.scrollback = settings.scrollback;
+          t.term.options.convertEol = settings.convertEol;
           t.term.options.theme = XTERM_THEMES[settings.theme];
           t.fit();
         } catch (_) { }
@@ -3638,6 +3898,13 @@ function isTyping(e) {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target.isContentEditable;
 }
 window.addEventListener("keydown", (e) => {
+  /* these two also work while the terminal (or the search box) has focus */
+  if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "S" || e.key === "s")) {
+    e.preventDefault(); saveTerminalLog(); return;
+  }
+  if (e.ctrlKey && e.shiftKey && !e.altKey && (e.key === "R" || e.key === "r")) {
+    e.preventDefault(); const t = activeTab(); if (t) t.resetDisplay(); return;
+  }
   if (isTyping(e)) {
     if (e.key === "Escape") closeModal();
     return;
@@ -3728,6 +3995,13 @@ function wireUi() {
   $("#btn-newtab").addEventListener("click", newTabMenu);
   $("#btn-settings").addEventListener("click", settingsModal);
   $("#btn-search").addEventListener("click", () => toggleSearch(true));
+  $("#btn-savelog").addEventListener("click", saveTerminalLog);
+  $("#search-case").addEventListener("click", () => {
+    searchCaseSensitive = !searchCaseSensitive;
+    localStorage.setItem("windlite.searchCase", searchCaseSensitive ? "1" : "0");
+    $("#search-case").classList.toggle("active", searchCaseSensitive);
+    doSearch(false);
+  });
   $("#btn-transfers").addEventListener("click", () => {
     transfers.isVisible() ? transfers.hide() : transfers.show();
   });

@@ -40,6 +40,9 @@ WindTerm 主程序并不开源（仓库只有部分组件），本项目是参�
   - 描述任务 → AI 自动在当前会话执行命令 → 分析输出 → 汇报结果（最多 8 步）
   - **目标终端可选**：面板顶部下拉框选择 AI 在哪个终端执行（默认跟随当前标签），也可在输入框用 `/use` 查看列表、`/use 2` 或 `/use 主机名` 切换、`/use 0` 恢复跟随；目标标签带 🤖 标记
   - 默认执行命令前弹确认（可在设置关闭）；自动附带终端最近 120 行作为上下文
+- **完整输出不丢失**：串口 / BIOS / SOL 长日志——回滚行数默认 20000（可调到 200000），另在后台保留本会话完整字节记录（≤16MB），💾 或 Ctrl+Shift+S 随时保存为日志文件（自动去除 ANSI 控制符、带标签名和时间戳文件名）
+- **终端搜索（Ctrl+Shift+F）**：匹配高亮 + 计数（第 N/共 M 处）、上一个/下一个、可切换区分大小写
+- **显示异常自动修复**：会话结束/断开时自动退出备用屏并复位光标/颜色/键盘模式；ipmitool SOL、BIOS Setup 等退出后若显示错乱，Ctrl+Shift+R 或右键「重置终端显示」一键恢复
 - 搜索（Ctrl+Shift+F）、复制粘贴（Ctrl+Shift+C/V）、字号（Ctrl+=/-/0）
 - 断线检测 + 一键重连/重新附加；关闭页面后服务进程自动退出
 
@@ -114,7 +117,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -SkipExe   
 |---|---|
 | Ctrl+Shift+T | 新建本地终端标签 |
 | Ctrl+Shift+N | 新建 SSH 会话 |
-| Ctrl+Shift+F | 终端内搜索 |
+| Ctrl+Shift+F | 终端内搜索（Aa 切换大小写） |
+| Ctrl+Shift+S | 保存当前终端完整输出为日志文件 |
+| Ctrl+Shift+R | 重置终端显示（乱码/错位/备用屏残留） |
 | Ctrl+W | 关闭当前标签 |
 | Ctrl+Shift+C / V | 复制 / 粘贴 |
 | Insert / Shift+Insert | 复制 / 粘贴（PuTTY 风格） |
