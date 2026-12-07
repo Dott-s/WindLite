@@ -500,6 +500,10 @@ const DEFAULT_SETTINGS = {
   /* some serial/BIOS consoles emit a bare LF: without this the next line
      starts in the middle of the screen ("staircase" output) */
   convertEol: true,
+  /* "保存并连接" only writes the session into the history once the dial
+     actually succeeded, so a typo / wrong password / down host does not
+     leave a junk entry behind (toggle in settings) */
+  saveSessionOnSuccess: true,
 };
 const SETTINGS_VERSION = 2;
 const XTERM_THEMES = {
@@ -1181,6 +1185,12 @@ class TermTab {
     this.status = "connected";
     this._everConnected = true;
     this._authAsked = false;
+    /* save-and-connect: the dial really succeeded, record the history entry */
+    if (this._historyToSave) {
+      const sess = this._historyToSave;
+      this._historyToSave = null;
+      saveHistorySession(sess);
+    }
     if (info) {
       if (info.id) this._setId(info.id);
       if (info.title) {
@@ -2188,21 +2198,30 @@ const aiPanel = new (class AIPanel {
 /* ============================ tab creation ============================ */
 /* the backend dedupes simultaneous dials: if it hands back a tab we already
    show, bring that one forward instead of mounting a second copy of it */
-function adoptInfo(params, info, colorInit) {
+function adoptInfo(params, info, colorInit, historySession) {
   const live = info && info.id ? app.tabs.get(info.id) : null;
-  if (live) { live.activate(); return live; }
+  if (live) {
+    if (historySession) {
+      if (live.status === "connected") saveHistorySession(historySession);
+      else live._historyToSave = historySession;
+    }
+    live.activate();
+    return live;
+  }
   const t = new TermTab(params, info);
   if (colorInit !== undefined) t.colorInit = colorInit;
+  /* persisted only after _onReady (real "connected"), see save-and-connect */
+  if (historySession) t._historyToSave = historySession;
   app.tabs.set(t.id, t);
   t.mount();
   t.activate();
   return t;
 }
 
-async function openSsh(params) {
+async function openSsh(params, historySession) {
   const info = await api("POST", "/api/connect", params);
   const t = adoptInfo(params, info,
-    settings.colorShell !== false ? SSH_COLOR_INIT : null);
+    settings.colorShell !== false ? SSH_COLOR_INIT : null, historySession);
   /* MobaXterm-like: after connecting, switch the sidebar to the
      remote-directory browser (auto-follows the terminal cwd) */
   if ($("#sidebar").classList.contains("collapsed")) setSidebarCollapsed(false);
@@ -2214,9 +2233,9 @@ async function openLocal(shellId) {
   const info = await api("POST", "/api/connect", params);
   return adoptInfo(params, info);
 }
-async function openSerial(params) {
+async function openSerial(params, historySession) {
   const info = await api("POST", "/api/connect", params);
-  return adoptInfo(params, info);
+  return adoptInfo(params, info, undefined, historySession);
 }
 
 /* ============================ SFTP panel ============================ */
@@ -3197,6 +3216,36 @@ async function connectSession(s) {
   }
 }
 
+/* persist a session into the sidebar history (used by "保存并连接" once the
+   connection is really up: a failed dial must not leave a junk entry) */
+async function saveHistorySession(sess) {
+  try {
+    await api("POST", "/api/sessions", sess);
+    loadSessions();
+  } catch (e) {
+    toast("保存会话失败: " + e.message, "error");
+  }
+}
+
+/* "保存并连接": connect first, save only after success (unless the user
+   turned the setting off or is editing an existing entry, where the edits
+   are explicitly meant to be persisted right away) */
+async function connectAndSave(obj) {
+  try {
+    if (obj.kind === "serial") {
+      return await openSerial(
+        { kind: "serial", serial_port: obj.serial_port, baud: obj.baud }, obj);
+    }
+    const params = {
+      kind: "ssh", host: obj.host, port: obj.port || 22, username: obj.username || "root",
+      password: obj.password || "", key_path: obj.key_path || "", passphrase: obj.passphrase || "",
+    };
+    return await openSsh(params, obj);
+  } catch (e) {
+    toast("连接失败: " + connErrorText(e.message), "error", 6000);
+  }
+}
+
 /* the eye button beside a masked input toggles its visibility */
 function wirePwEyes(root) {
   $$(".pw-eye", root).forEach((btn) => {
@@ -3373,10 +3422,17 @@ function sessionModal(editing, copyOf, presetGroup) {
   $(".ss-saveconn", modal).addEventListener("click", async () => {
     const obj = collect();
     if (!obj) return;
-    const saved = await api("POST", "/api/sessions", obj);
     backdrop.remove();
-    loadSessions();
-    connectSession(saved);
+    /* new entry: save only after the connection succeeds (setting); an
+       existing entry keeps the old save-first behaviour so edits are not
+       lost when the dial fails */
+    if (settings.saveSessionOnSuccess === false || obj.id) {
+      const saved = await api("POST", "/api/sessions", obj);
+      loadSessions();
+      connectSession(saved);
+    } else {
+      connectAndSave(obj);
+    }
   });
 }
 
@@ -3674,6 +3730,10 @@ function settingsModal() {
       <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
       <div class="form-hint">串口 / BIOS 长日志：回滚行数越大能回看越多（默认 20000）；用 💾 或 Ctrl+Shift+S 可把本会话<b>完整输出</b>（不受回滚行数限制）保存为日志文件。</div>
 
+      <div class="st-sub">会话历史</div>
+      <div class="chk-row"><input type="checkbox" class="st-save-success" id="st-save-success" ${settings.saveSessionOnSuccess !== false ? "checked" : ""}><label for="st-save-success">仅连接成功后才保存会话（「保存并连接」失败时不写入历史）</label></div>
+      <div class="form-hint">关闭后：「保存并连接」会先把会话写入历史再尝试连接，连接失败也会保留这条记录。</div>
+
       <div class="st-sub">AI 助手</div>
       <div class="ai-api-fields">
         <div class="form-row ai-ep-row">
@@ -3901,6 +3961,7 @@ function settingsModal() {
       settings.theme = $(".st-theme", modal).value;
       settings.colorShell = $(".st-color", modal).checked;
       settings.convertEol = $(".st-convert", modal).checked;
+      settings.saveSessionOnSuccess = $(".st-save-success", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
       for (const t of app.tabs.values()) {
