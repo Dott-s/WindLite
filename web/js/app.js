@@ -73,6 +73,35 @@ function toast(msg, type = "info", ms = 3500) {
   setTimeout(() => t.remove(), ms);
 }
 
+/* ---------- clipboard ---------- */
+/* navigator.clipboard rejects when the document is not focused (clicking the
+   app back into the foreground, some webviews) and the old execCommand path
+   still works there: try both and report whether the text really landed, so
+   we never claim "已复制" for a write that silently failed. */
+function copyToClipboard(text) {
+  const fallback = () => {
+    const prev = document.activeElement;
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (prev && prev !== document.body && prev.focus) prev.focus();
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).then(() => true, () => fallback());
+  }
+  return Promise.resolve(fallback());
+}
+
 /* paramiko reports a rejected / dead sftp channel as the bare text
    "Channel closed." - say what actually happened instead */
 function channelError(e) {
@@ -1041,14 +1070,29 @@ class TermTab {
     } catch (_) { }
 
     /* ---- events ---- */
+    /* A mouse-reporting TUI (opencode, vim with 'mouse', tmux, htop ...) gets
+       every pointer move forwarded as input, and xterm drops the selection as
+       soon as it sends something -- so merely moving the mouse killed the
+       highlight before the user could reach 复制 (the menu then said 未选中文字).
+       While a selection exists, swallow hover moves and the right button so the
+       highlight stays put; a left click or typing still clears it as usual. */
+    const keepSelection = (e) => {
+      const tracking = (this.term.modes && this.term.modes.mouseTrackingMode) || "none";
+      if (tracking === "none" || !this.term.hasSelection()) return;
+      if (e.type === "mousemove" ? !e.buttons : e.button === 2) e.stopPropagation();
+    };
+    for (const ev of ["mousemove", "mousedown", "mouseup"]) {
+      wrap.addEventListener(ev, keepSelection, true);
+    }
+
     wrap.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      const hasSel = !!this.term.getSelection();
+      const sel = this.term.getSelection();   /* snapshot: see copySelection */
       showCtx(e.clientX, e.clientY, [
-        { label: "复制", action: () => this.copySelection(), },
+        { label: "复制", action: () => this.copySelection(sel), },
         { label: "粘贴", action: () => this.paste() },
         "-",
-        ...(hasSel ? [{ label: "保存选中为宏命令", action: () => macroPanel.addFrom(this.term.getSelection()) }] : []),
+        ...(sel ? [{ label: "保存选中为宏命令", action: () => macroPanel.addFrom(sel) }] : []),
         { label: "全选", action: () => this.term.selectAll() },
         { label: "清屏", action: () => this.term.clear() },
         { label: "重置终端显示（修复乱码/错位）", action: () => this.resetDisplay() },
@@ -1628,14 +1672,16 @@ class TermTab {
       }
     }
   }
-  copySelection() {
-    const sel = this.term.getSelection();
-    if (sel) {
-      navigator.clipboard.writeText(sel).catch(() => { });
-      toast("已复制", "ok", 1600);
-    } else {
-      toast("未选中文字", "info", 1400);
-    }
+  /* `text` lets the context menu pass the selection it was opened on: xterm
+     drops the highlight the moment it forwards anything to a mouse-reporting
+     TUI, and the menu must still copy what the user saw selected */
+  copySelection(text) {
+    const sel = text != null ? text : this.term.getSelection();
+    if (!sel) { toast("未选中文字", "info", 1400); return; }
+    copyToClipboard(sel).then((ok) => {
+      if (ok) toast("已复制", "ok", 1600);
+      else toast("复制失败：浏览器拒绝了剪贴板写入，可改用 Ctrl+Shift+C", "error", 4000);
+    });
   }
   paste() {
     navigator.clipboard.readText().then((t) => {
