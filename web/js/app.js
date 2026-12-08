@@ -1715,11 +1715,22 @@ class TermTab {
 }
 
 /* ============================ server monitor bar ============================ */
+/* absolute warn/crit thresholds per metric; the network bar is handled
+   separately because it is scaled against the link speed, not 100% */
+const MON_TH = {
+  cpu: { warn: 80, crit: 95 },
+  mem: { warn: 85, crit: 95 },
+  swap: { warn: 70, crit: 90 },
+  disk: { warn: 80, crit: 90 },
+};
+const NET_MIN_PEAK = 1048576;  /* 1 MB/s floor for the auto-scale */
+
 const monitor = new (class Monitor {
   constructor() {
     this.el = $("#monitor");
     this.enabled = localStorage.getItem("windlite.monitor") !== "0";
-    this.netPeak = 1;      /* auto scale for the network bar */
+    this.netPeak = NET_MIN_PEAK;   /* auto scale when link speed is unknown */
+    this.levels = {};              /* metric -> current warn/crit class */
     this.timer = null;
     if (this.enabled) this.el.classList.remove("hidden");
     $("#btn-monitor").addEventListener("click", () => this.setEnabled(!this.enabled));
@@ -1741,6 +1752,12 @@ const monitor = new (class Monitor {
   /* called on tab switch / connect / close */
   refresh() {
     const t = activeTab();
+    if (this.tabId !== (t && t.id)) {
+      /* different host: drop the previous host's peak and colour state */
+      this.tabId = t && t.id;
+      this.levels = {};
+      this.netPeak = NET_MIN_PEAK;
+    }
     const ok = this.enabled && t && t.kind === "ssh" && t.status === "connected";
     if (ok) { this.el.classList.remove("hidden"); this.start(); }
     else { this.el.classList.add("hidden"); this.stop(); }
@@ -1759,22 +1776,34 @@ const monitor = new (class Monitor {
     const cells = [];
     /* CPU: fixed 0-100 bar */
     const cpu = (d.cpu_pct === null || d.cpu_pct === undefined) ? null : d.cpu_pct;
-    cells.push(this.cell("CPU", cpu, cpu === null ? "采样中…" : cpu + "%"));
-    /* network: bar auto-scaled to the recent peak */
-    const rx = d.net.rx, tx = d.net.tx;
-    this.netPeak = Math.max(rx, tx, this.netPeak * 0.97, 1);
-    const netPct = Math.round(100 * Math.max(rx, tx) / this.netPeak);
+    cells.push(this.cell("CPU", cpu, cpu === null ? "采样中…" : cpu + "%", null, { key: "cpu" }));
+    /* network: scale against the reported link speed when available; without
+       one fall back to a slowly decaying peak with a 1 MB/s floor so ordinary
+       traffic does not peg the bar (and turn it red) on every spike */
+    const rx = d.net.rx, tx = d.net.tx, top = Math.max(rx, tx);
+    const link = d.net.link || 0;
+    let netPct, netTh;
+    if (link > 0) {
+      netPct = Math.round(100 * top / link);
+      netTh = { warn: 70, crit: 90 };
+    } else {
+      this.netPeak = Math.max(top, this.netPeak * 0.85, NET_MIN_PEAK);
+      netPct = Math.round(100 * top / this.netPeak);
+      netTh = { warn: null };        /* relative scale: colour would be noise */
+    }
     cells.push(this.cell("网络", netPct,
-      "↓" + fmtRate(rx) + "  ↑" + fmtRate(tx), "accent2"));
+      "↓" + fmtRate(rx) + "  ↑" + fmtRate(tx), "accent2",
+      { key: "net", warn: netTh.warn, crit: netTh.crit,
+        tip: link > 0 ? `链路 ${fmtRate(link)}` : "按近期峰值缩放" }));
     cells.push(this.cell("内存", d.mem_pct,
-      `${d.mem_pct}% · ${fmtSize(d.mem_used)} / ${fmtSize(d.mem_total)}`));
+      `${d.mem_pct}% · ${fmtSize(d.mem_used)} / ${fmtSize(d.mem_total)}`, null, { key: "mem" }));
     if (d.swap_total > 0) {
       const sp = Math.round(100 * d.swap_used / d.swap_total);
       cells.push(this.cell("Swap", sp,
-        `${sp}% · ${fmtSize(d.swap_used)} / ${fmtSize(d.swap_total)}`));
+        `${sp}% · ${fmtSize(d.swap_used)} / ${fmtSize(d.swap_total)}`, null, { key: "swap" }));
     }
     if (d.disk) cells.push(this.cell("磁盘 /", d.disk.pct,
-      `${d.disk.pct}% · ${fmtSize(d.disk.used)} / ${fmtSize(d.disk.total)}`));
+      `${d.disk.pct}% · ${fmtSize(d.disk.used)} / ${fmtSize(d.disk.total)}`, null, { key: "disk" }));
     if (d.load) cells.push(this.cell("负载 (1/5/15)", null,
       d.load.map((x) => x.toFixed(2)).join("  ")));
     cells.push(this.cell("运行时间", null, fmtUptime(d.uptime)));
@@ -1782,20 +1811,36 @@ const monitor = new (class Monitor {
     st.innerHTML = "";
     for (const c of cells) st.append(c);
   }
-  cell(name, pct, val, cls) {
+  cell(name, pct, val, cls, opts) {
+    opts = opts || {};
     const c = el("div", "mon-cell");
     c.append(el("div", "mc-name", name));
     if (pct !== null && pct !== undefined) {
       const bar = el("div", "mc-bar");
       const fill = el("div", "mc-fill" + (cls ? " " + cls : ""));
-      fill.style.width = Math.min(100, pct) + "%";
-      if (pct >= 90) fill.classList.add("crit");
-      else if (pct >= 75) fill.classList.add("warn");
+      fill.style.width = Math.min(100, Math.max(0, pct)) + "%";
+      const level = this.level(opts.key || name, pct, opts);
+      if (level) fill.classList.add(level);
+      if (opts.tip) bar.title = opts.tip;
       bar.append(fill);
       c.append(bar);
     }
     c.append(el("div", "mc-val", val));
     return c;
+  }
+  /* warn/crit with hysteresis: a single 3 s spike may enter the level, but a
+     small drop does not flip the colour back and forth */
+  level(key, pct, opts) {
+    const th = MON_TH[key] || MON_TH.cpu;
+    const warn = "warn" in opts ? opts.warn : th.warn;
+    const crit = "crit" in opts ? opts.crit : th.crit;
+    if (warn === null) { this.levels[key] = ""; return ""; }
+    const prev = this.levels[key] || "";
+    let lv = "";
+    if ((crit != null && pct >= crit) || (prev === "crit" && pct >= crit - 5)) lv = "crit";
+    else if (pct >= warn || (prev === "warn" && pct >= warn - 5)) lv = "warn";
+    this.levels[key] = lv;
+    return lv;
   }
 })();
 

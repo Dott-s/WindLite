@@ -389,6 +389,15 @@ df -kP / 2>/dev/null | awk 'NR==2{print "disk "$2" "$3" "$4}'
 . /etc/os-release 2>/dev/null; echo "os ${PRETTY_NAME:-Linux}"
 echo "cores $(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 0)"
 echo "host $(hostname 2>/dev/null)"
+for d in /sys/class/net/*; do
+  n=${d##*/}
+  [ "$n" = "lo" ] && continue
+  s=$(cat "$d/speed" 2>/dev/null)
+  [ -n "$s" ] || s=-1
+  m=0
+  [ -e "$d/master" ] && m=1
+  echo "iface $n $s $m"
+done
 '''
 
 _MON_PREV = {}  # tab id -> previous parsed sample
@@ -413,6 +422,17 @@ def _parse_monitor(out):
                 d["load"] = [float(x) for x in parts[1:4]]
             elif key == "net":
                 d.setdefault("net", {})[parts[1]] = (int(parts[2]), int(parts[3]))
+            elif key == "iface":
+                name = parts[1]
+                try:
+                    speed = int(parts[2])
+                except ValueError:
+                    speed = -1
+                d.setdefault("if_speed", {})[name] = speed
+                # slaves (bond/team/bridge members) are counted by their
+                # master too; keep track so the rate is not summed twice
+                if len(parts) > 3 and parts[3] == "1":
+                    d.setdefault("net_slaves", set()).add(name)
             elif key == "disk":
                 d["disk"] = tuple(int(x) for x in parts[1:4])  # kB total/used/avail
             elif key == "os":
@@ -456,13 +476,22 @@ async def tab_monitor(request, tab):
 
     # network rates from counter deltas
     rx_bps = tx_bps = 0
+    link_bps = None
     if prev and prev.get("net") and cur.get("net"):
         dt = max(0.001, (cur["ts"] - prev["ts"]) / 1000.0)
+        slaves = cur.get("net_slaves") or set()
         for iface, (rx, tx) in cur["net"].items():
+            if iface in slaves:
+                continue
             p = prev["net"].get(iface)
             if p and rx >= p[0]:
                 rx_bps += (rx - p[0]) / dt
                 tx_bps += (tx - p[1]) / dt
+    # link capacity (bytes/s) for a fixed, meaningful network bar scale
+    cand = [spd * 125000 for name, spd in (cur.get("if_speed") or {}).items()
+            if spd > 0 and name not in (cur.get("net_slaves") or set())]
+    if cand:
+        link_bps = max(cand)
 
     mt = cur["mem_total"] * 1024
     ma = (cur.get("mem_avail", cur.get("mem_free", 0))) * 1024
@@ -479,7 +508,8 @@ async def tab_monitor(request, tab):
         "mem_pct": round(100.0 * (mt - ma) / mt, 1) if mt else 0,
         "swap_total": st, "swap_used": st - sf,
         "load": cur.get("load"),
-        "net": {"rx": round(rx_bps, 1), "tx": round(tx_bps, 1)},
+        "net": {"rx": round(rx_bps, 1), "tx": round(tx_bps, 1),
+                "link": round(link_bps) if link_bps else None},
         "disk": {"total": disk[0] * 1024, "used": disk[1] * 1024,
                  "pct": round(100.0 * disk[1] / disk[0], 1) if disk and disk[0] else 0}
         if disk else None,
