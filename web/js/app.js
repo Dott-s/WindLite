@@ -535,6 +535,10 @@ const DEFAULT_SETTINGS = {
      TUIs get it turned off automatically (see tabConvertEol()) -- they use
      the opposite convention. */
   convertEol: true,
+  /* TUI apps (opencode, tmux, nvim with clipboard=osc52) hand us their text
+     as an OSC 52 escape sequence; the terminal is the only side that can put
+     it in the local clipboard.  Off = ignore those requests. */
+  osc52: true,
   /* "保存并连接" only writes the session into the history once the dial
      actually succeeded, so a typo / wrong password / down host does not
      leave a junk entry behind (toggle in settings) */
@@ -1066,6 +1070,34 @@ class TermTab {
           if (p && this.sftp) this.sftp.checkFollow(p);
         } catch (_) { }
         return false;
+      });
+    } catch (_) { }
+
+    /* ---- OSC 52: the remote program writes the local clipboard ---- */
+    /* TUI apps (opencode, lazygit, nvim with clipboard=osc52) cannot reach the
+       clipboard themselves, so they ask the terminal with
+       ESC ] 52 ; <target> ; <base64> BEL.  xterm.js leaves that unimplemented,
+       which is why their "copied to clipboard" toast did nothing here. */
+    try {
+      this.term.parser.registerOscHandler(52, (data) => {
+        if (settings.osc52 === false) return true;    /* user opted out */
+        const m = /^[^;]*;([A-Za-z0-9+/=]*)$/.exec(String(data || ""));
+        if (!m || !m[1] || m[1] === "?") return true; /* "?" = read request */
+        if (m[1].length > 140000) return true;        /* > ~100 KB: refuse */
+        let text = "";
+        try {
+          const bin = atob(m[1]);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          text = new TextDecoder("utf-8").decode(bytes);
+        } catch (_) { return true; }
+        if (!text) return true;
+        copyToClipboard(text).then((ok) => {
+          /* the app usually shows its own "copied" message: only speak up
+             when the browser actually refused the write */
+          if (!ok) toast("终端程序请求写入剪贴板失败（浏览器拒绝）", "error", 3000);
+        });
+        return true;
       });
     } catch (_) { }
 
@@ -3857,6 +3889,7 @@ function settingsModal() {
         </select></div>
       <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">SSH 彩色 shell（Ubuntu 风格提示符 / ls / grep）</label></div>
       <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">裸 LF 自动换行（串口 / BIOS 日志不再“阶梯”错行；全屏程序自动按标准语义）</label></div>
+      <div class="chk-row"><input type="checkbox" class="st-osc52" id="st-osc52" ${settings.osc52 !== false ? "checked" : ""}><label for="st-osc52">允许终端程序写入剪贴板（OSC 52：opencode / tmux / nvim 里的“复制”靠它）</label></div>
       <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
       <div class="form-hint">串口 / BIOS 长日志：回滚行数越大能回看越多（默认 20000）；用 💾 或 Ctrl+Shift+S 可把本会话<b>完整输出</b>（不受回滚行数限制）保存为日志文件。</div>
 
@@ -4091,6 +4124,7 @@ function settingsModal() {
       settings.theme = $(".st-theme", modal).value;
       settings.colorShell = $(".st-color", modal).checked;
       settings.convertEol = $(".st-convert", modal).checked;
+      settings.osc52 = $(".st-osc52", modal).checked;
       settings.saveSessionOnSuccess = $(".st-save-success", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
