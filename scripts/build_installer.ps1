@@ -145,38 +145,41 @@ if (-not (Test-Path $exe)) { throw "missing $exe (drop -SkipExe)" }
 Step "[2/3] Smoke test (start, /api/ping, --quit)"
 $env:WLITE_NO_WINDOW = "1"
 $env:WLITE_NO_TRAY = "1"
-$state = Join-Path $env:USERPROFILE ".windterm-lite\runtime.json"
-# the person building may have WindLite running right now: keep their state file
-$stateBak = $null
-if (Test-Path $state) {
-    $stateBak = "$state.bak"
-    Copy-Item $state $stateBak -Force
-}
-Remove-Item $state -ErrorAction SilentlyContinue
-$p = Start-Process $exe -ArgumentList "--resident" -PassThru
-$ok = $false
-$port = 0
-for ($i = 0; $i -lt 150; $i++) {
-    Start-Sleep -Milliseconds 200
-    if (Test-Path $state) {
-        try {
-            $port = (Get-Content $state -Raw | ConvertFrom-Json).port
-            $r = Invoke-WebRequest "http://127.0.0.1:$port/api/ping" -UseBasicParsing -TimeoutSec 2
-            if ($r.Content -match "windlite") { $ok = $true; break }
-        } catch { }
+# Isolate the test from a WindLite the builder may be running right now: a
+# throw-away home means a separate runtime.json / sessions.json, and
+# --no-handoff stops the exe from exiting when the live instance answers on
+# the default port (that used to make the smoke test fail on dev machines).
+$prevUp = $env:USERPROFILE; $prevHome = $env:HOME
+$testHome = Join-Path $env:TEMP "windlite_smoke_home"
+Remove-Item $testHome -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path $testHome | Out-Null
+$env:USERPROFILE = $testHome
+$env:HOME = $testHome
+$state = Join-Path $testHome ".windterm-lite\runtime.json"
+try {
+    $p = Start-Process $exe -ArgumentList "--resident", "--no-handoff" -PassThru
+    $ok = $false
+    $port = 0
+    for ($i = 0; $i -lt 150; $i++) {
+        Start-Sleep -Milliseconds 200
+        if (Test-Path $state) {
+            try {
+                $port = (Get-Content $state -Raw | ConvertFrom-Json).port
+                $r = Invoke-WebRequest "http://127.0.0.1:$port/api/ping" -UseBasicParsing -TimeoutSec 2
+                if ($r.Content -match "windlite") { $ok = $true; break }
+            } catch { }
+        }
     }
-}
-if (-not $ok) { throw "smoke test failed: /api/ping did not answer" }
-$r = Invoke-WebRequest "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
-if ($r.Content -notmatch "WindLite") { throw "smoke test failed: index.html not served" }
-& $exe --quit | Out-Null
-Start-Sleep -Milliseconds 800
-if (-not $p.HasExited) { $p.Kill() }
-# restore the running instance's state file (and undo a stale leftover)
-Remove-Item $state -ErrorAction SilentlyContinue
-if ($stateBak) {
-    Move-Item $stateBak $state -Force
-    Remove-Item $stateBak -ErrorAction SilentlyContinue
+    if (-not $ok) { throw "smoke test failed: /api/ping did not answer" }
+    $r = Invoke-WebRequest "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
+    if ($r.Content -notmatch "WindLite") { throw "smoke test failed: index.html not served" }
+    & $exe --quit | Out-Null
+    Start-Sleep -Milliseconds 800
+    if (-not $p.HasExited) { $p.Kill() }
+} finally {
+    $env:USERPROFILE = $prevUp
+    $env:HOME = $prevHome
+    Remove-Item $testHome -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "     smoke ok" -ForegroundColor Green
 

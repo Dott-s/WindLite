@@ -33,9 +33,12 @@ if __name__ == "__main__":
         _prof("--quit: asking running instance to exit")
         quit_running()
         raise SystemExit(0)
-    if try_handoff(sys.argv,
-                   resident=("--resident" in sys.argv)
-                   or bool(os.environ.get("WLITE_RESIDENT"))):
+    # --no-handoff: build/smoke-test launches must not exit just because a
+    # live instance answers on the default port
+    if "--no-handoff" not in sys.argv and try_handoff(
+            sys.argv,
+            resident=("--resident" in sys.argv)
+            or bool(os.environ.get("WLITE_RESIDENT"))):
         raise SystemExit(0)
     _prof("not running -> starting server")
 
