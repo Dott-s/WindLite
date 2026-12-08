@@ -498,7 +498,9 @@ const DEFAULT_SETTINGS = {
   theme: "dark",
   colorShell: true,
   /* some serial/BIOS consoles emit a bare LF: without this the next line
-     starts in the middle of the screen ("staircase" output) */
+     starts in the middle of the screen ("staircase" output).  Full-screen
+     TUIs get it turned off automatically (see tabConvertEol()) -- they use
+     the opposite convention. */
   convertEol: true,
   /* "保存并连接" only writes the session into the history once the dial
      actually succeeded, so a typo / wrong password / down host does not
@@ -560,6 +562,18 @@ const settings = loadSettings();
 function saveSettings() {
   settings.v = SETTINGS_VERSION;
   localStorage.setItem("windlite.settings", JSON.stringify(settings));
+}
+
+/* 裸 LF 自动换行（convertEol）只对“打印式”日志流有意义：串口 / BIOS / SOL
+   控制台发的是裸 LF，不补回车就会整屏“阶梯”错行。
+   全屏 TUI（vim / htop / less / opencode …，Windows 上还有 ConPTY 的逐行擦除）
+   走的是标准语义「LF 只下移、不改列」：定位到第 N 列后连发若干 "\n" 逐行擦，
+   一旦 LF 被当成回车，从第二行起就落到第 1 列 —— 内容整块左移、右边擦不干净
+   （opencode 的 /model 面板错行就是这么来的）。所以只要标签页进入备用屏幕，
+   就自动按标准语义关掉它；串口 / BIOS 日志留在普通屏幕，行为不变。 */
+function tabConvertEol(tab) {
+  if (settings.convertEol === false) return false;
+  return !(tab && tab._altScreen);
 }
 
 /* ============================ app state ============================ */
@@ -873,6 +887,7 @@ class TermTab {
     this.userClosed = false;
     this.zmodemActive = false;
     this.cols = 80; this.rows = 24;
+    this._altScreen = false;   /* true while a full-screen TUI owns the pane */
     this._lastResize = "";
     this.colorInit = null;   /* one-shot SSH colour init, sent when the ws opens */
     this._replay = null;         /* ANSI snapshot replayed after a reconnect */
@@ -913,7 +928,7 @@ class TermTab {
       scrollback: settings.scrollback,
       theme: XTERM_THEMES[settings.theme] || XTERM_THEMES.dark,
       cursorBlink: true,
-      convertEol: settings.convertEol !== false,
+      convertEol: tabConvertEol(this),
       allowProposedApi: true, /* search addon decorations need the proposed API */
     });
     this.term.open(termHost);
@@ -929,6 +944,22 @@ class TermTab {
     try {
       this.term.loadAddon(new WebglAddon.WebglAddon());
     } catch (_) { /* canvas fallback */ }
+
+    /* full-screen TUI enters the alternate buffer -> bare-LF auto-wrap off for
+       this pane (see tabConvertEol); leaving it restores the user setting.  The
+       switch fires synchronously while the chunk is parsed, so the very first
+       frame of the TUI is already drawn with the standard LF semantics. */
+    try {
+      this.term.buffer.onBufferChange((buf) => {
+        const alt = !!buf && buf.type === "alternate";
+        if (alt === this._altScreen) return;
+        this._altScreen = alt;
+        const want = tabConvertEol(this);
+        try {
+          if (this.term.options.convertEol !== want) this.term.options.convertEol = want;
+        } catch (_) { }
+      });
+    } catch (_) { /* older xterm without onBufferChange: keep the setting as-is */ }
 
     this.term.onData((s) => {
       if (this.zmodemActive || !this._wsOpen()) return;
@@ -3726,7 +3757,7 @@ function settingsModal() {
           <option value="light" ${settings.theme === "light" ? "selected" : ""}>浅色</option>
         </select></div>
       <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">SSH 彩色 shell（Ubuntu 风格提示符 / ls / grep）</label></div>
-      <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">裸 LF 自动换行（串口 / BIOS 日志不再“阶梯”错行）</label></div>
+      <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">裸 LF 自动换行（串口 / BIOS 日志不再“阶梯”错行；全屏程序自动按标准语义）</label></div>
       <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
       <div class="form-hint">串口 / BIOS 长日志：回滚行数越大能回看越多（默认 20000）；用 💾 或 Ctrl+Shift+S 可把本会话<b>完整输出</b>（不受回滚行数限制）保存为日志文件。</div>
 
@@ -3969,7 +4000,7 @@ function settingsModal() {
           t.term.options.fontSize = settings.fontSize;
           t.term.options.fontFamily = settings.fontFamily;
           t.term.options.scrollback = settings.scrollback;
-          t.term.options.convertEol = settings.convertEol;
+          t.term.options.convertEol = tabConvertEol(t);
           t.term.options.theme = XTERM_THEMES[settings.theme];
           t.fit();
         } catch (_) { }
