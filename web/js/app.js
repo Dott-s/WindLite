@@ -472,6 +472,10 @@ function showFileEditor(info) {
 function showCtx(x, y, items) {
   hideCtx();
   const menu = el("div", "ctxmenu");
+  /* keep keyboard focus where it was: mousedown on a non-focusable <div>
+     otherwise blurs the active element, so right-click -> 粘贴 left the
+     terminal's hidden textarea unfocused and typing went nowhere */
+  menu.addEventListener("mousedown", (e) => e.preventDefault());
   for (const it of items) {
     if (it === "-") { menu.append(el("div", "ctx-sep")); continue; }
     const item = el("div", "ctx-item" + (it.danger ? " danger" : ""), it.label);
@@ -1639,6 +1643,10 @@ class TermTab {
         this.ws.send(enc.encode(t));
         toast("已粘贴", "ok", 1600);
       }
+      /* the clipboard-permission prompt can drop focus to <body>; take it
+         back only if nothing else (AI box, find bar) claimed it meanwhile */
+      const ae = document.activeElement;
+      if (!ae || ae === document.body) this.term.focus();
     }).catch(() => toast("无法读取剪贴板（需授权）", "error"));
   }
   /* send a saved macro to this terminal; newlines become Enter presses */
