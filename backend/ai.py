@@ -82,39 +82,189 @@ async def chat_completion(cfg, messages, timeout=120):
 # --------------------------------------------------------------------------
 # command extraction from LLM reply
 
-def parse_command(reply):
-    """Return (command, explain) if the reply is (only) a command instruction.
+_CMD_KEYS = ("command", "cmd", "shell", "script")
+_EXPLAIN_KEYS = ("explain", "description", "why", "reason", "note")
+_SHELL_LANGS = frozenset((
+    "bash", "sh", "shell", "zsh", "console", "shell-session", "shellsession"))
 
-    explain is a one-line description of what the command does, provided by
-    the model; None when absent (older models / plain formats)."""
+
+def _repair_json(s):
+    """Best-effort fix for the two things models get wrong most often:
+    raw newlines/tabs inside strings, and trailing commas."""
+    out = []
+    in_str = False
+    esc = False
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                out.append(ch)
+                esc = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\r":
+                if i + 1 < n and s[i + 1] == "\n":
+                    i += 1
+                out.append("\\n")
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+            elif ch == ",":
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if j < n and s[j] in "}]":   # trailing comma
+                    pass
+                else:
+                    out.append(ch)
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _loads_lenient(s):
+    try:
+        return json.loads(s)
+    except ValueError:
+        pass
+    try:
+        return json.loads(_repair_json(s))
+    except ValueError:
+        return None
+
+
+def _match_brace(text, start):
+    """Return the balanced {...} substring starting at text[start] == '{'."""
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
+
+
+def _iter_json_objects(text):
+    """Yield every JSON object found anywhere in text (tolerates prose
+    before/after the object and slightly invalid JSON)."""
+    dec = json.JSONDecoder()
+    i = text.find("{")
+    while i >= 0:
+        obj = None
+        end = i + 1
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            seg = _match_brace(text, i)
+            if seg:
+                obj = _loads_lenient(seg)
+                end = i + len(seg)
+        if obj is not None:
+            yield obj
+            i = text.find("{", end)
+        else:
+            i = text.find("{", i + 1)
+
+
+def _cmd_from_obj(obj):
+    if isinstance(obj, list):
+        parts = [str(x).strip() for x in obj if isinstance(x, (str, int, float))]
+        parts = [p for p in parts if p]
+        return "\n".join(parts) or None, None
+    if not isinstance(obj, dict):
+        return None, None
+    command = None
+    for k in _CMD_KEYS:
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            command = v.strip()
+            break
+        if isinstance(v, list) and v:
+            c, _ = _cmd_from_obj(v)
+            if c:
+                command = c
+                break
+    if not command:
+        return None, None
+    explain = None
+    for k in _EXPLAIN_KEYS:
+        v = obj.get(k)
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            explain = str(v).strip()
+            break
+    return command, explain
+
+
+def _from_json_text(text):
+    for obj in _iter_json_objects(text):
+        cmd, explain = _cmd_from_obj(obj)
+        if cmd:
+            return cmd, explain
+    return None, None
+
+
+def parse_command(reply):
+    """Return (command, explain) if the reply asks for a command.
+
+    Tolerant on purpose: models often wrap the JSON in prose or a code fence,
+    or emit raw newlines inside string values. If any of that happens the old
+    parser gave up and the raw JSON was shown in the chat as the final answer.
+    explain is a one-line description of what the command does, or None."""
     t = (reply or "").strip()
     if not t:
         return None, None
 
-    def _explain_from(j):
-        ex = j.get("explain") or j.get("description") or j.get("why")
-        return str(ex).strip() if ex else None
+    # 1) JSON object anywhere in the reply (also covers fences / prose)
+    cmd, explain = _from_json_text(t)
+    if cmd:
+        return cmd, explain
 
-    # strict: whole reply is JSON {"command": "...", "explain": "..."}
-    try:
-        j = json.loads(t)
-        if isinstance(j, dict) and j.get("command"):
-            return str(j["command"]).strip(), _explain_from(j)
-    except ValueError:
-        pass
-    # fenced code block covering (almost) the whole reply
-    m = re.search(r"^```[a-zA-Z]*\s*\n(.*?)\n```\s*$", t, re.S)
+    # 2) fenced code block covering (almost) the whole reply
+    m = re.fullmatch(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)\r?\n?```", t, re.S)
     if m:
-        return m.group(1).strip(), None
-    # "$ cmd" style
+        body = m.group(2).strip()
+        if body:
+            return body, None
+
+    # 3) any fenced block explicitly tagged as a shell language
+    for m in re.finditer(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", t, re.S):
+        lang = (m.group(1) or "").lower()
+        body = m.group(2).strip()
+        if body and (lang in _SHELL_LANGS or
+                     body.startswith(("sudo ", "iptables ", "$ "))):
+            return (body[2:].strip() if body.startswith("$ ") else body), None
+
+    # 4) "$ cmd" style
     if t.startswith("$ "):
         return t[2:].strip(), None
-    # JSON embedded after "command:" prefix
-    m = re.search(r'\{"command"\s*:\s*"((?:[^"\\]|\\.)*)"(?:\s*,\s*"(?:explain|description)"\s*:\s*"((?:[^"\\]|\\.)*)")?\s*\}', t)
-    if m and len(t) < 500:
-        cmd = m.group(1).replace('\\"', '"').strip()
-        ex = m.group(2)
-        return cmd, (ex.replace('\\"', '"').strip() if ex else None)
     return None, None
 
 
