@@ -36,7 +36,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务:"
-Name: "autostart"; Description: "开机后台常驻（托盘运行，双击启动几乎没有延迟）"; GroupDescription: "附加任务:"
+Name: "autostart"; Description: "开机后台常驻（托盘运行，双击启动几乎没有延迟）"; GroupDescription: "附加任务:"; Flags: unchecked
 
 [Files]
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -79,4 +79,14 @@ begin
       Sleep(600);
     end;
   end;
+end;
+
+{ The autostart entry can also be enabled from the app's settings dialog
+  ("设置 → 启动 → 开机自启动"), in which case the installer's [Registry]
+  entry above was not created -- remove it unconditionally on uninstall. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RegDeleteValue(HKEY_CURRENT_USER,
+      'Software\Microsoft\Windows\CurrentVersion\Run', 'WindLite');
 end;

@@ -713,6 +713,24 @@ input:focus, select:focus { border-color: var(--accent); }
 }
 .pw-eye:hover { color: var(--fg); background: var(--hover); }
 .form-hint { color: var(--fg-dim); font-size: 11.5px; margin: 4px 0 10px 98px; }
+/* small "?" badge; the floating card (.wl-tip) is filled from data-tip */
+.hint-q {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 1px solid var(--border); color: var(--fg-dim);
+  font-size: 10px; font-weight: 600; line-height: 1; cursor: help;
+  user-select: none;
+}
+.hint-q:hover { border-color: var(--accent); color: var(--accent); }
+.wl-tip {
+  position: fixed; z-index: 300; max-width: 340px; padding: 7px 10px;
+  background: var(--bg3); color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  font-size: 11.5px; line-height: 1.65; white-space: normal;
+  pointer-events: none;
+}
+.wl-tip.hidden { display: none; }
+.st-autostart-hint.hidden { display: none; }
 .ai-model-row .ai-model-box { flex: 1; display: flex; gap: 4px; min-width: 0; }
 .ai-model-row .ai-model-box input { flex: 1; min-width: 0; }
 

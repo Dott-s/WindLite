@@ -65,6 +65,40 @@ function debounce(fn, ms) {
   return function (...a) { clearTimeout(t); t = setTimeout(() => fn.apply(this, a), ms); };
 }
 
+/* ---------- hover tips: any [data-tip] element shows a floating card ---------- */
+(function initTips() {
+  const tip = el("div", "wl-tip hidden");
+  document.body.append(tip);
+  let cur = null;
+  const show = (target) => {
+    tip.textContent = target.dataset.tip || "";
+    tip.classList.remove("hidden");
+    const r = target.getBoundingClientRect();
+    const tr = tip.getBoundingClientRect();
+    const left = Math.max(8, Math.min(
+      window.innerWidth - tr.width - 8, r.left + r.width / 2 - tr.width / 2));
+    let top = r.bottom + 6;
+    if (top + tr.height > window.innerHeight - 8) top = r.top - tr.height - 6;
+    tip.style.left = left + "px";
+    tip.style.top = Math.max(8, top) + "px";
+  };
+  document.addEventListener("mouseover", (e) => {
+    const t = e.target.closest ? e.target.closest("[data-tip]") : null;
+    if (!t || t === cur) return;
+    cur = t;
+    show(t);
+  });
+  document.addEventListener("mouseout", (e) => {
+    if (!cur || (e.relatedTarget && cur.contains(e.relatedTarget))) return;
+    cur = null;
+    tip.classList.add("hidden");
+  });
+  document.addEventListener("scroll", () => {
+    cur = null;
+    tip.classList.add("hidden");
+  }, true);
+})();
+
 /* ---------- toast ---------- */
 function toast(msg, type = "info", ms = 3500) {
   const t = el("div", "toast " + type, msg);
@@ -3881,21 +3915,22 @@ function settingsModal() {
       <div class="st-sub">终端</div>
       <div class="form-row"><label>字号</label><input type="number" class="st-font" min="8" max="32" value="${settings.fontSize}"></div>
       <div class="form-row"><label>字体</label><input class="st-family" value="${settings.fontFamily.replace(/"/g, "&quot;")}"></div>
-      <div class="form-row"><label>回滚行数</label><input type="number" class="st-scroll" min="100" max="200000" step="100" value="${settings.scrollback}"></div>
+      <div class="form-row"><label>回滚行数</label><span class="hint-q" data-tip="终端最多保留多少行历史输出（默认 20000 行）。串口 / BIOS 长日志可以调大；用 💾 或 Ctrl+Shift+S 保存完整输出不受此限制。">?</span><input type="number" class="st-scroll" min="100" max="200000" step="100" value="${settings.scrollback}"></div>
       <div class="form-row"><label>主题</label>
         <select class="st-theme">
           <option value="dark" ${settings.theme === "dark" ? "selected" : ""}>深色</option>
           <option value="light" ${settings.theme === "light" ? "selected" : ""}>浅色</option>
         </select></div>
-      <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">SSH 彩色 shell（Ubuntu 风格提示符 / ls / grep）</label></div>
-      <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">裸 LF 自动换行（串口 / BIOS 日志不再“阶梯”错行；全屏程序自动按标准语义）</label></div>
-      <div class="chk-row"><input type="checkbox" class="st-osc52" id="st-osc52" ${settings.osc52 !== false ? "checked" : ""}><label for="st-osc52">允许终端程序写入剪贴板（OSC 52：opencode / tmux / nvim 里的“复制”靠它）</label></div>
-      <div class="form-hint">仅在新建的 SSH（bash）会话里生效：不修改远端文件，已有彩色提示符的机器保持不变。</div>
-      <div class="form-hint">串口 / BIOS 长日志：回滚行数越大能回看越多（默认 20000）；用 💾 或 Ctrl+Shift+S 可把本会话<b>完整输出</b>（不受回滚行数限制）保存为日志文件。</div>
+      <div class="chk-row"><input type="checkbox" class="st-color" id="st-color" ${settings.colorShell !== false ? "checked" : ""}><label for="st-color">彩色 shell</label><span class="hint-q" data-tip="新建 SSH（bash）会话时自动套用 Ubuntu 风格彩色提示符与 ls / grep 彩色别名。只在当前会话生效，不修改远端文件。">?</span></div>
+      <div class="chk-row"><input type="checkbox" class="st-convert" id="st-convert" ${settings.convertEol !== false ? "checked" : ""}><label for="st-convert">LF 自动换行</label><span class="hint-q" data-tip="串口 / BIOS / SOL 日志只发裸 LF 时自动补回车，避免整屏阶梯错行。全屏程序（vim / htop / opencode 等）自动按标准语义处理。">?</span></div>
+      <div class="chk-row"><input type="checkbox" class="st-osc52" id="st-osc52" ${settings.osc52 !== false ? "checked" : ""}><label for="st-osc52">剪贴板 (OSC 52)</label><span class="hint-q" data-tip="允许终端程序通过 OSC 52 写入本机剪贴板，例如 opencode / tmux / nvim 里的“复制”。关闭后这些请求会被忽略。">?</span></div>
 
       <div class="st-sub">会话历史</div>
-      <div class="chk-row"><input type="checkbox" class="st-save-success" id="st-save-success" ${settings.saveSessionOnSuccess !== false ? "checked" : ""}><label for="st-save-success">仅连接成功后才保存会话（「保存并连接」失败时不写入历史）</label></div>
-      <div class="form-hint">关闭后：「保存并连接」会先把会话写入历史再尝试连接，连接失败也会保留这条记录。</div>
+      <div class="chk-row"><input type="checkbox" class="st-save-success" id="st-save-success" ${settings.saveSessionOnSuccess !== false ? "checked" : ""}><label for="st-save-success">连接成功后才保存会话</label><span class="hint-q" data-tip="开启后，「保存并连接」只有真正连上才写入历史，避免密码错误 / 主机离线留下垃圾记录；关闭则先写入再连接，失败也保留。">?</span></div>
+
+      <div class="st-sub">启动</div>
+      <div class="chk-row"><input type="checkbox" class="st-autostart" id="st-autostart"><label for="st-autostart">开机自启动</label><span class="hint-q" data-tip="登录 Windows 后在后台常驻（托盘图标），不弹出窗口，下次打开几乎瞬间完成。关闭后会删除注册表启动项，下次登录不再自动运行。">?</span></div>
+      <div class="form-hint st-autostart-hint hidden"></div>
 
       <div class="st-sub">AI 助手</div>
       <div class="ai-api-fields">
@@ -3915,8 +3950,8 @@ function settingsModal() {
           </div>
         </div>
       </div>
-      <div class="chk-row"><input type="checkbox" class="ai-confirm-cb" id="ai-confirm-cb" ${aiCfg.confirm !== false ? "checked" : ""}><label for="ai-confirm-cb">AI 执行命令前需要我确认</label></div>
-      <div class="form-hint ai-test-hint">兼容 OpenAI 接口的服务均可使用（DeepSeek / GLM / 通义 / Kimi / 豆包 / OpenAI…）</div>
+      <div class="chk-row"><input type="checkbox" class="ai-confirm-cb" id="ai-confirm-cb" ${aiCfg.confirm !== false ? "checked" : ""}><label for="ai-confirm-cb">执行前需确认</label></div>
+      <div class="form-hint ai-test-hint">兼容 OpenAI 接口（DeepSeek / GLM / Kimi / OpenAI…）</div>
 
       <details class="help-sec">
         <summary>❓ 帮助：终端配色说明 &amp; 全部快捷键</summary>
@@ -3967,6 +4002,24 @@ function settingsModal() {
   api("GET", "/api/ai/config").catch(() => ({ mode: "openai" })).then((aiCfg) => {
     const { backdrop, modal } = build(aiCfg || { mode: "openai" });
     wirePwEyes(modal);
+
+    /* ---- logon autostart toggle (Windows registry Run key) ---- */
+    const autoCb = $(".st-autostart", modal);
+    const autoHint = $(".st-autostart-hint", modal);
+    api("GET", "/api/autostart").then((st) => {
+      autoCb.checked = !!st.enabled;
+      autoCb.dataset.initial = st.enabled ? "1" : "0";
+      autoCb.dataset.loaded = "1";
+      if (!st.supported) {
+        autoCb.disabled = true;
+        autoHint.textContent = "当前平台不支持开机自启动";
+        autoHint.classList.remove("hidden");
+      }
+    }).catch(() => {
+      autoCb.disabled = true;
+      autoHint.textContent = "读取启动项状态失败";
+      autoHint.classList.remove("hidden");
+    });
 
     /* ---- model list auto-fetch ---- */
     const modelHint = $(".ai-test-hint", modal);
@@ -4128,6 +4181,14 @@ function settingsModal() {
       settings.saveSessionOnSuccess = $(".st-save-success", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
+      if (autoCb.dataset.loaded === "1" &&
+          (autoCb.checked ? "1" : "0") !== autoCb.dataset.initial) {
+        try {
+          await api("POST", "/api/autostart", { enabled: autoCb.checked });
+        } catch (e) {
+          toast("开机自启动设置失败: " + e.message, "error");
+        }
+      }
       for (const t of app.tabs.values()) {
         try {
           t.term.options.fontSize = settings.fontSize;

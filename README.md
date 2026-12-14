@@ -92,8 +92,8 @@ windlite.pyw             # 启动器：已运行则开新标签页，未运行�
 | **Nuitka（默认）** | ~1.3 s | ~0.18 s | 80 MB / 62 文件 | 首次约 5-15 分钟 |
 | PyInstaller | ~1.5 s | ~0.36 s | 48 MB / 92 文件 | 约 1 分钟 |
 
-想彻底消除冷启动：开启「开机后台常驻」（安装时勾选，或安装后运行
-`reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v WindLite /d "\"%LOCALAPPDATA%\Programs\WindLite\WindLite.exe\" --resident"`）。
+想彻底消除冷启动：开启「开机后台常驻」（安装时勾选，或安装后在
+「设置 → 启动 → 开机自启动」打开；关闭也在这里，会删除注册表启动项）。
 
 ## 打包 / 构建
 

@@ -61,6 +61,7 @@ from backend.macros import MacroStore
 from backend.store import SessionStore
 from backend.tabs import TabManager
 from backend import ai as aimod
+from backend import autostart
 from backend import tray
 from backend.quickopen import find_edge, open_url
 
@@ -1064,6 +1065,20 @@ async def api_quit(request):
     return web.json_response({"ok": True})
 
 
+async def autostart_get(request):
+    """Whether WindLite starts (resident) at Windows logon."""
+    return web.json_response(autostart.status())
+
+
+async def autostart_post(request):
+    """Turn the logon autostart entry on/off."""
+    data = await body_json(request)
+    try:
+        return web.json_response(autostart.set_enabled(bool(data.get("enabled"))))
+    except OSError as e:  # noqa: BLE001
+        return json_error("写入启动项失败: %s" % e, 500)
+
+
 async def watchdog(app):
     start = time.time()
     idle_since = None
@@ -1215,6 +1230,8 @@ def make_app(port):
 
     app.router.add_get("/api/ping", lambda r: web.json_response({"app": "windlite"}))
     app.router.add_post("/api/quit", api_quit)
+    app.router.add_get("/api/autostart", autostart_get)
+    app.router.add_post("/api/autostart", autostart_post)
     app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
     app.router.add_get("/favicon.ico", lambda r: web.FileResponse(ROOT / "assets" / "icon.ico"))
     app.router.add_get("/api/sessions", sessions_list)
