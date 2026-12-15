@@ -1086,6 +1086,18 @@ async def update_check(request):
     return web.json_response(await updater.check_update(force=force))
 
 
+async def update_install(request):
+    """One-click update: speed-test sources, download the fastest and install."""
+    res = updater.start_install()
+    if not res.get("ok"):
+        return json_error(res.get("error") or "无法开始更新", status=res.get("status", 400))
+    return web.json_response(res)
+
+
+async def update_install_status(request):
+    return web.json_response(updater.install_status())
+
+
 async def watchdog(app):
     start = time.time()
     idle_since = None
@@ -1241,6 +1253,8 @@ def make_app(port):
     app.router.add_post("/api/autostart", autostart_post)
     app.router.add_get("/api/version", lambda r: web.json_response({"version": updater.APP_VERSION}))
     app.router.add_get("/api/update/check", update_check)
+    app.router.add_post("/api/update/install", update_install)
+    app.router.add_get("/api/update/install/status", update_install_status)
     app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
     app.router.add_get("/favicon.ico", lambda r: web.FileResponse(ROOT / "assets" / "icon.ico"))
     app.router.add_get("/api/sessions", sessions_list)

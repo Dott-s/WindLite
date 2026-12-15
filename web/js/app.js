@@ -4341,6 +4341,11 @@ function updateModal(info) {
         ${info.published_at ? ` · 发布时间：${escHtml(String(info.published_at).slice(0, 10))}` : ""}
       </div>
       <pre class="upd-notes"></pre>
+      <div class="upd-progress hidden">
+        <div class="upd-progress-text"></div>
+        <div class="upd-progress-bar"><div class="upd-progress-fill"></div></div>
+        <div class="upd-tests"></div>
+      </div>
       <div class="upd-links">
         <a href="https://gitee.com/deng-xingxin/wind-lite/releases" target="_blank" rel="noopener">Gitee 发行版</a>
         <a href="https://github.com/Dott-s/WindLite/releases" target="_blank" rel="noopener">GitHub Releases</a>
@@ -4349,7 +4354,8 @@ function updateModal(info) {
     </div>
     <div class="modal-foot">
       <button class="btn upd-close">稍后</button>
-      <button class="btn primary upd-open">前往下载</button>
+      <button class="btn upd-open">前往下载</button>
+      <button class="btn primary upd-install">一键更新</button>
     </div>`);
   $(".upd-notes", modal).textContent = (info.notes || "（该版本没有填写更新说明）").trim();
   const assetsEl = $(".upd-assets", modal);
@@ -4366,6 +4372,48 @@ function updateModal(info) {
     link.append(name, size);
     assetsEl.append(link);
   }
+  const progressEl = $(".upd-progress", modal);
+  const progressText = $(".upd-progress-text", modal);
+  const progressFill = $(".upd-progress-fill", modal);
+  const testsEl = $(".upd-tests", modal);
+  const installBtn = $(".upd-install", modal);
+  const openBtn = $(".upd-open", modal);
+  const closeBtn = $(".upd-close", modal);
+  const setBusy = (busy) => {
+    installBtn.disabled = busy;
+    openBtn.disabled = busy;
+    closeBtn.disabled = busy;
+    const mc = $(".m-close", modal);
+    if (mc) mc.disabled = busy;
+  };
+  const renderState = (s) => {
+    progressEl.classList.remove("hidden");
+    progressEl.classList.toggle("err", s.phase === "error");
+    let text = s.message || "";
+    if (s.phase === "downloading") {
+      const src = s.source_label || s.source || "";
+      text = `正在从 ${src} 下载：${fmtSize(s.bytes || 0)}` +
+        (s.total ? ` / ${fmtSize(s.total)}` : "") +
+        (s.speed ? `（${fmtSize(s.speed)}/s）` : "");
+    } else if (s.phase === "installing") {
+      text = s.message || "正在安装更新并重启…";
+    }
+    progressText.textContent = text;
+    let pct = 0;
+    if (s.phase === "installing") pct = 100;
+    else if (s.total > 0 && s.bytes > 0) pct = Math.min(100, s.bytes * 100 / s.total);
+    progressFill.style.width = pct + "%";
+    progressFill.classList.toggle("indeterminate",
+      (s.phase === "checking" || s.phase === "testing" || s.phase === "downloading") && !pct);
+    const tests = Array.isArray(s.tests) ? s.tests : [];
+    testsEl.innerHTML = tests.map((t) => {
+      const label = escHtml(t.source_label || t.source || "");
+      if (t.ok) {
+        return `<div class="upd-test ok"><span>${label}</span><span>${escHtml(fmtSize(t.speed || 0))}/s · ${escHtml(String(t.elapsed_ms || 0))} ms</span></div>`;
+      }
+      return `<div class="upd-test bad"><span>${label}</span><span>测速失败${t.error ? "：" + escHtml(String(t.error).slice(0, 80)) : ""}</span></div>`;
+    }).join("");
+  };
   $(".upd-open", modal).addEventListener("click", () => {
     if (info.url) window.open(info.url, "_blank", "noopener");
     backdrop.remove();
@@ -4373,6 +4421,54 @@ function updateModal(info) {
   $(".upd-close", modal).addEventListener("click", () => {
     if (info.latest) localStorage.setItem("windlite.updateDismissed", info.latest);
     backdrop.remove();
+  });
+  installBtn.addEventListener("click", async () => {
+    setBusy(true);
+    renderState({ phase: "checking", message: "正在准备一键更新…", tests: [] });
+    try {
+      await api("POST", "/api/update/install", {});
+    } catch (e) {
+      renderState({ phase: "error", message: "更新失败：" + e.message, tests: [] });
+      setBusy(false);
+      return;
+    }
+    const oldVer = info.current || currentAppVersion;
+    let installing = false;
+    const pollRestart = async () => {
+      if (!document.body.contains(modal)) return;
+      try {
+        const res = await fetch("/api/version", { cache: "no-store" });
+        if (res.ok) {
+          const v = await res.json();
+          if (v && v.version && v.version !== oldVer) {
+            location.reload();
+            return;
+          }
+        }
+      } catch (_) { /* server is restarting */ }
+      setTimeout(pollRestart, 1000);
+    };
+    const poll = async () => {
+      if (!document.body.contains(modal)) return;
+      let s = null;
+      try {
+        s = await api("GET", "/api/update/install/status");
+      } catch (_) {
+        /* server went down for installation */
+        if (installing) setTimeout(pollRestart, 800);
+        else setTimeout(poll, 600);
+        return;
+      }
+      renderState(s || {});
+      if (s && s.phase === "error") { setBusy(false); return; }
+      if (s && s.phase === "installing") {
+        installing = true;
+        setTimeout(pollRestart, 1000);
+        return;
+      }
+      setTimeout(poll, 400);
+    };
+    poll();
   });
 }
 
