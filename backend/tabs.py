@@ -121,7 +121,8 @@ class BaseTab:
 
     def info(self):
         return {"id": self.id, "kind": self.kind, "title": self.title,
-                "status": self.status, "error": self.error}
+                "status": self.status, "error": self.error,
+                "byte_backspace": bool(getattr(self, "byte_backspace", False))}
 
 
 class SshTab(BaseTab):
@@ -131,6 +132,7 @@ class SshTab(BaseTab):
         self.params = params
         self.client = None
         self.chan = None
+        self.byte_backspace = False
         self._sftp = None
         self._sftp_lock = threading.RLock()
 
@@ -164,6 +166,18 @@ class SshTab(BaseTab):
         transport = client.get_transport()
         transport.set_keepalive(30)
         self.client = client
+        # C/POSIX locales make readline count UTF-8 bytes as columns; expose
+        # that so the terminal frontend can repair backspace redraws.
+        try:
+            _stdin, stdout, _stderr = client.exec_command(
+                'printf "%s|%s|%s" "$LC_ALL" "$LC_CTYPE" "$LANG"', timeout=4)
+            stdout.channel.settimeout(4)
+            raw_loc = stdout.read(256).decode("utf-8", "replace").strip()
+            eff = next((p.strip() for p in raw_loc.split("|") if p.strip()), "")
+            low = eff.lower().replace("_", "-")
+            self.byte_backspace = not ("utf-8" in low or "utf8" in low)
+        except Exception:  # noqa: BLE001
+            self.byte_backspace = False
         self.chan = client.invoke_shell(
             term="xterm-256color",
             width=int(self.params.get("cols") or 80),

@@ -6,6 +6,17 @@
 const $ = (s, r) => (r || document).querySelector(s);
 const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
 const enc = new TextEncoder();
+function utf8ByteLen(s) {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
 
 async function api(method, url, body) {
   const opts = { method, headers: {} };
@@ -974,6 +985,14 @@ class TermTab {
     this._transcript = [];
     this._transcriptLen = 0;
     this.TRANSCRIPT_MAX = 16 * 1024 * 1024;
+    /* SSH shells whose locale is C/POSIX run readline in byte mode: they
+       count UTF-8 bytes as one cell and can redraw from the middle of a
+       multibyte character.  Output then goes through a small repair queue. */
+    this.byteBackspace = !!(info && info.byte_backspace);
+    this._outOps = [];
+    this._outBusy = false;
+    this._bsOldBytes = null;
+    this._contRepair = null;
   }
 
   mount() {
@@ -1085,7 +1104,8 @@ class TermTab {
     this.sentry = new Zmodem.Sentry({
       to_terminal: (octets) => {
         try { this._captureOutput(new Uint8Array(octets)); } catch (_) { }
-        this.term.write(new Uint8Array(octets));
+        if (this.byteBackspace) this._enqueueOutput(octets);
+        else this.term.write(new Uint8Array(octets));
         if (this.kind === "ssh") this.sftpFollowSoon();
       },
       sender: (octets) => {
@@ -1340,6 +1360,7 @@ class TermTab {
     }
     if (info) {
       if (info.id) this._setId(info.id);
+      if (info.byte_backspace !== undefined) this.byteBackspace = !!info.byte_backspace;
       if (info.title) {
         this.title = info.title;
         $(".t-title", this.chip).textContent = info.title;
@@ -1491,6 +1512,129 @@ class TermTab {
       this._deadKey = null;
     }
     if (this.deadBar) { this.deadBar.remove(); this.deadBar = null; }
+  }
+
+  /* ---- C/POSIX-locale line-editor output repair ----
+     readline in a single-byte locale treats every UTF-8 byte as one column:
+     a backspace run is a byte count (not display columns), and a redraw can
+     start in the middle of a multibyte character (the common leading bytes
+     are assumed to still be on screen).  Convert those runs to real column
+     moves and re-attach the dropped leading bytes before xterm sees them. */
+  _enqueueOutput(octets) {
+    const bytes = octets instanceof Uint8Array ? octets : new Uint8Array(octets);
+    let start = 0;
+    for (let i = 0; i < bytes.length; i++) {
+      if (bytes[i] !== 8) continue;
+      if (i > start) this._outOps.push({ type: "text", bytes: bytes.slice(start, i) });
+      let j = i;
+      while (j < bytes.length && bytes[j] === 8) j++;
+      this._outOps.push({ type: "bs", count: j - i });
+      i = j - 1;
+      start = j;
+    }
+    if (start < bytes.length) this._outOps.push({ type: "text", bytes: bytes.slice(start) });
+    this._pumpOutput();
+  }
+
+  _pumpOutput() {
+    if (this._outBusy) return;
+    while (this._outOps.length) {
+      let op = this._outOps.shift();
+      if (op.type === "bs" && this._contRepair) {
+        /* a backspace arrived while a split-character repair was waiting:
+           emit the held bytes untouched and handle the backspace normally */
+        const held = this._contRepair.pending;
+        this._contRepair = null;
+        this._bsOldBytes = null;
+        this._outOps.unshift(op);
+        op = { type: "text", bytes: held, raw: true };
+      }
+      let data;
+      if (op.type === "bs") data = this._byteBackspaces(op.count);
+      else data = op.raw ? op.bytes : this._repairTextBytes(op.bytes);
+      if (!data || !data.length) continue;
+      this._outBusy = true;
+      try {
+        this.term.write(data, () => {
+          this._outBusy = false;
+          this._pumpOutput();
+        });
+      } catch (_) {
+        this._outBusy = false;
+      }
+      return;
+    }
+  }
+
+  _byteBackspaces(count) {
+    try {
+      const b = this.term.buffer.active;
+      if (!b || b.type === "alternate") {
+        this._bsOldBytes = null;
+        return "\b".repeat(count);
+      }
+      const line = b.getLine(b.baseY + b.cursorY);
+      const cx = b.cursorX;
+      if (!line || cx <= 0) { this._bsOldBytes = null; return ""; }
+      const chars = [];
+      let col = 0;
+      while (col < cx) {
+        const cell = line.getCell(col);
+        if (!cell) { col++; continue; }
+        const w = cell.getWidth();
+        if (w === 0) { col++; continue; }
+        const ch = cell.getChars();
+        chars.push({ col, bytes: utf8ByteLen(ch) || (w > 0 ? w : 1) });
+        col += w > 0 ? w : 1;
+      }
+      if (!chars.length) { this._bsOldBytes = null; return "\b".repeat(Math.min(count, cx)); }
+      let budget = count, idx = chars.length - 1, target = cx;
+      while (budget > 0 && idx >= 0) {
+        const c = chars[idx--];
+        if (budget >= c.bytes) { budget -= c.bytes; target = c.col; }
+        else { target = c.col; budget = 0; }
+      }
+      if (target < cx) {
+        const cell = line.getCell(target);
+        const ch = cell && cell.getWidth() > 0 ? cell.getChars() : "";
+        this._bsOldBytes = ch ? enc.encode(ch) : null;
+      } else {
+        this._bsOldBytes = null;
+      }
+      const moved = cx - target;
+      if (moved <= 0) return "";
+      return "\b".repeat(moved);
+    } catch (_) {
+      this._bsOldBytes = null;
+      return "\b".repeat(count);
+    }
+  }
+
+  _repairTextBytes(bytes) {
+    if (!bytes || !bytes.length) return null;
+    let oldBytes = this._bsOldBytes;
+    let buf = bytes;
+    if (this._contRepair) {
+      oldBytes = this._contRepair.oldBytes;
+      buf = this._concatBytes(this._contRepair.pending, bytes);
+      this._contRepair = null;
+    }
+    this._bsOldBytes = null;
+    if (!oldBytes || oldBytes.length <= 1) return buf;
+    const isCont = (x) => x >= 0x80 && x <= 0xBF;
+    if (!isCont(buf[0])) return buf;
+    let m = 0;
+    while (m < buf.length && isCont(buf[m])) m++;
+    if (m === buf.length && m < oldBytes.length - 1) {
+      this._contRepair = { oldBytes, pending: buf };
+      return null;
+    }
+    if (m > oldBytes.length - 1) m = oldBytes.length - 1;
+    const k = oldBytes.length - m;
+    const out = new Uint8Array(k + buf.length);
+    out.set(oldBytes.subarray(0, k), 0);
+    out.set(buf, k);
+    return out;
   }
 
   /* ---- full-session transcript (independent of xterm scrollback) ---- */
