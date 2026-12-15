@@ -63,6 +63,7 @@ from backend.tabs import TabManager
 from backend import ai as aimod
 from backend import autostart
 from backend import tray
+from backend import updater
 from backend.quickopen import find_edge, open_url
 
 _prof("backend imported")
@@ -1079,6 +1080,12 @@ async def autostart_post(request):
         return json_error("写入启动项失败: %s" % e, 500)
 
 
+async def update_check(request):
+    """Check GitHub / Gitee Releases for a newer WindLite version."""
+    force = request.query.get("force", "") in ("1", "true", "yes")
+    return web.json_response(await updater.check_update(force=force))
+
+
 async def watchdog(app):
     start = time.time()
     idle_since = None
@@ -1232,6 +1239,8 @@ def make_app(port):
     app.router.add_post("/api/quit", api_quit)
     app.router.add_get("/api/autostart", autostart_get)
     app.router.add_post("/api/autostart", autostart_post)
+    app.router.add_get("/api/version", lambda r: web.json_response({"version": updater.APP_VERSION}))
+    app.router.add_get("/api/update/check", update_check)
     app.router.add_get("/standby.html", lambda r: web.FileResponse(WEB / "standby.html"))
     app.router.add_get("/favicon.ico", lambda r: web.FileResponse(ROOT / "assets" / "icon.ico"))
     app.router.add_get("/api/sessions", sessions_list)

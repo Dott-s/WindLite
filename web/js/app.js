@@ -577,6 +577,8 @@ const DEFAULT_SETTINGS = {
      actually succeeded, so a typo / wrong password / down host does not
      leave a junk entry behind (toggle in settings) */
   saveSessionOnSuccess: true,
+  /* check GitHub / Gitee Releases for a newer build when the window opens */
+  autoUpdateCheck: true,
 };
 const SETTINGS_VERSION = 2;
 const XTERM_THEMES = {
@@ -3956,6 +3958,19 @@ function settingsModal() {
       <div class="chk-row"><input type="checkbox" class="ai-confirm-cb" id="ai-confirm-cb" ${aiCfg.confirm !== false ? "checked" : ""}><label for="ai-confirm-cb">执行前需确认</label></div>
       <div class="form-hint ai-test-hint">兼容 OpenAI 接口（DeepSeek / GLM / Kimi / OpenAI…）</div>
 
+      <div class="st-sub">关于与更新</div>
+      <div class="upd-row">
+        <span class="upd-current">当前版本 v1.0.0</span>
+        <button type="button" class="btn upd-check">检查更新</button>
+        <button type="button" class="btn primary upd-view hidden">查看更新</button>
+      </div>
+      <div class="st-links">
+        <a href="https://gitee.com/deng-xingxin/wind-lite" target="_blank" rel="noopener">Gitee 仓库：gitee.com/deng-xingxin/wind-lite</a>
+        <a href="https://github.com/Dott-s/WindLite" target="_blank" rel="noopener">GitHub 仓库：github.com/Dott-s/WindLite</a>
+      </div>
+      <div class="upd-status">启动时自动检查 GitHub / Gitee 的 Release 版本</div>
+      <div class="chk-row"><input type="checkbox" class="st-autoupdate" id="st-autoupdate" ${settings.autoUpdateCheck !== false ? "checked" : ""}><label for="st-autoupdate">启动时自动检查更新</label><span class="hint-q" data-tip="打开 WindLite 后自动查询 GitHub / Gitee 最新 Release。发现新版本会在标题栏显示“新版本”按钮，可查看更新说明并前往发布页下载。">?</span></div>
+
       <details class="help-sec">
         <summary>❓ 帮助：终端配色说明 &amp; 全部快捷键</summary>
         <div class="help-note" style="margin-top:8px">
@@ -4005,6 +4020,40 @@ function settingsModal() {
   api("GET", "/api/ai/config").catch(() => ({ mode: "openai" })).then((aiCfg) => {
     const { backdrop, modal } = build(aiCfg || { mode: "openai" });
     wirePwEyes(modal);
+
+    /* ---- about / check for updates ---- */
+    const updCurrent = $(".upd-current", modal);
+    const updStatus = $(".upd-status", modal);
+    const updViewBtn = $(".upd-view", modal);
+    const syncUpdVersion = () => { updCurrent.textContent = `当前版本 v${currentAppVersion}`; };
+    syncUpdVersion();
+    const showUpdStatus = (text, cls) => {
+      updStatus.textContent = text;
+      updStatus.className = "upd-status" + (cls ? " " + cls : "");
+    };
+    if (updateInfo && updateInfo.has_update) {
+      showUpdStatus(`发现新版本 ${updateInfo.latest}（当前 v${updateInfo.current}）`, "ok");
+      updViewBtn.classList.remove("hidden");
+    }
+    $(".upd-check", modal).addEventListener("click", async () => {
+      showUpdStatus("正在检查更新…", "");
+      updViewBtn.classList.add("hidden");
+      const r = await checkForUpdate({ manual: true });
+      syncUpdVersion();
+      if (!r) {
+        showUpdStatus("检查更新失败，请稍后重试", "err");
+      } else if (r.has_update) {
+        showUpdStatus(`发现新版本 ${r.latest}（当前 v${r.current}），来源：${r.source_label || r.source}`, "ok");
+        updViewBtn.classList.remove("hidden");
+      } else if (r.ok) {
+        showUpdStatus(r.latest ? `当前已是最新版本 v${r.current}` : (r.message || "暂未找到 Release 发布版本"), "ok");
+      } else {
+        showUpdStatus("检查更新失败：" + ((r.errors || []).join("；") || "网络错误"), "err");
+      }
+    });
+    updViewBtn.addEventListener("click", () => {
+      if (updateInfo) updateModal(updateInfo);
+    });
 
     /* ---- logon autostart toggle (Windows registry Run key) ---- */
     const autoCb = $(".st-autostart", modal);
@@ -4182,6 +4231,7 @@ function settingsModal() {
       settings.convertEol = $(".st-convert", modal).checked;
       settings.osc52 = $(".st-osc52", modal).checked;
       settings.saveSessionOnSuccess = $(".st-save-success", modal).checked;
+      settings.autoUpdateCheck = $(".st-autoupdate", modal).checked;
       saveSettings();
       document.body.classList.toggle("light", settings.theme === "light");
       if (autoCb.dataset.loaded === "1" &&
@@ -4210,19 +4260,99 @@ function settingsModal() {
   });
 }
 
+/* ============================ updates ============================ */
+let currentAppVersion = "1.0.0";
+let updateInfo = null;
+
+async function checkForUpdate(opts = {}) {
+  const manual = !!opts.manual;
+  try {
+    const r = await api("GET", "/api/update/check" + (manual ? "?force=1" : ""));
+    if (r && r.current) currentAppVersion = r.current;
+    updateInfo = r || null;
+    const btn = $("#btn-update");
+    if (btn) {
+      if (r && r.has_update) {
+        btn.textContent = "⬆ 新版本 " + r.latest;
+        btn.title = `发现新版本 ${r.latest}（当前 v${r.current}），点击查看`;
+        btn.classList.remove("hidden");
+        if (!manual && !opts.silent &&
+            localStorage.getItem("windlite.updateDismissed") !== r.latest) {
+          toast(`发现新版本 ${r.latest}（当前 v${r.current}）`, "info", 5000);
+        }
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
+    updateStatusbar();
+    return r;
+  } catch (e) {
+    if (manual) return { ok: false, errors: [e.message || String(e)] };
+    return null;
+  }
+}
+
+function updateModal(info) {
+  if (!info) return;
+  const assets = Array.isArray(info.assets) ? info.assets : [];
+  const { backdrop, modal } = openModal(`
+    <div class="modal-head"><span>发现新版本 ${escHtml(info.latest || "")}</span><button class="m-close">×</button></div>
+    <div class="modal-body upd-modal">
+      <div class="upd-meta">
+        当前版本 <span class="upd-version">v${escHtml(info.current || "")}</span>
+        → 最新版本 <span class="upd-version">${escHtml(info.latest || "")}</span>
+        ${info.source_label ? ` · 来源：${escHtml(info.source_label)}` : ""}
+        ${info.published_at ? ` · 发布时间：${escHtml(String(info.published_at).slice(0, 10))}` : ""}
+      </div>
+      <pre class="upd-notes"></pre>
+      <div class="upd-links">
+        <a href="https://gitee.com/deng-xingxin/wind-lite/releases" target="_blank" rel="noopener">Gitee 发行版</a>
+        <a href="https://github.com/Dott-s/WindLite/releases" target="_blank" rel="noopener">GitHub Releases</a>
+      </div>
+      <div class="upd-assets"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn upd-close">稍后</button>
+      <button class="btn primary upd-open">前往下载</button>
+    </div>`);
+  $(".upd-notes", modal).textContent = (info.notes || "（该版本没有填写更新说明）").trim();
+  const assetsEl = $(".upd-assets", modal);
+  for (const a of assets) {
+    const link = document.createElement("a");
+    link.className = "upd-asset";
+    link.href = a.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    const name = document.createElement("span");
+    name.textContent = a.name || "下载";
+    const size = document.createElement("span");
+    size.textContent = a.size ? fmtSize(a.size) : "下载";
+    link.append(name, size);
+    assetsEl.append(link);
+  }
+  $(".upd-open", modal).addEventListener("click", () => {
+    if (info.url) window.open(info.url, "_blank", "noopener");
+    backdrop.remove();
+  });
+  $(".upd-close", modal).addEventListener("click", () => {
+    if (info.latest) localStorage.setItem("windlite.updateDismissed", info.latest);
+    backdrop.remove();
+  });
+}
+
 /* ============================ statusbar ============================ */
 function updateStatusbar() {
   const t = activeTab();
   const left = $("#status-left");
   const right = $("#status-right");
   const cwdEl = $("#status-cwd");
-  if (!t) { left.textContent = "就绪"; right.textContent = "WindLite v0.1"; cwdEl.classList.add("hidden"); return; }
+  if (!t) { left.textContent = "就绪"; right.textContent = "WindLite v" + currentAppVersion; cwdEl.classList.add("hidden"); return; }
   const stMap = { connected: ["已连接", "ok"], connecting: ["连接中…", "bad"], closed: ["已断开", "bad"], detached: ["已分离", "bad"] };
   const [txt, cls] = stMap[t.status] || [t.status, "bad"];
   left.textContent = t.kindIcon() + " " + t.title + " ";
   const dot = el("span", "st-dot " + cls);
   left.append(dot, txt);
-  right.textContent = `${t.cols}×${t.rows} · WindLite v0.1`;
+  right.textContent = `${t.cols}×${t.rows} · WindLite v${currentAppVersion}`;
   /* live cwd of the active ssh tab (follow mode) */
   if (t.kind === "ssh" && t.sftp && t.sftp.cwd) {
     cwdEl.textContent = "📁 " + t.sftp.cwd;
@@ -4334,6 +4464,9 @@ function wireUi() {
 
   $("#btn-newtab").addEventListener("click", newTabMenu);
   $("#btn-settings").addEventListener("click", settingsModal);
+  $("#btn-update").addEventListener("click", () => {
+    if (updateInfo && updateInfo.has_update) updateModal(updateInfo);
+  });
   $("#btn-search").addEventListener("click", () => toggleSearch(true));
   $("#btn-savelog").addEventListener("click", saveTerminalLog);
   $("#search-case").addEventListener("click", () => {
@@ -4463,10 +4596,20 @@ function dedupTabs() {
   keepAlive();
   loadSessions();
   try {
-    const shells = await api("GET", "/api/local/shells");
+    const [shells, ver] = await Promise.all([
+      api("GET", "/api/local/shells").catch(() => null),
+      api("GET", "/api/version").catch(() => null),
+    ]);
     if (Array.isArray(shells) && shells.length) app.shells = shells;
+    if (ver && ver.version) currentAppVersion = ver.version;
   } catch (_) { }
   updateStatusbar();
+  setTimeout(() => {
+    if (settings.autoUpdateCheck !== false) checkForUpdate().catch(() => { });
+  }, 2500);
+  setInterval(() => {
+    if (settings.autoUpdateCheck !== false) checkForUpdate({ silent: true }).catch(() => { });
+  }, 6 * 3600 * 1000);
   /* open an initial local terminal, like WindTerm does */
   const initial = app.shells.find((s) => s.id === "pwsh") || app.shells[0];
   if (initial) openLocal(initial.id).catch(() => { });
