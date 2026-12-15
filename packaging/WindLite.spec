@@ -6,7 +6,7 @@ Build:  python -m PyInstaller --noconfirm --clean packaging/WindLite.spec
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 datas = [
     (str(ROOT / "web"), "web"),

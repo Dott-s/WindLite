@@ -1,7 +1,7 @@
 ﻿; WindLite installer (Inno Setup 6)
 ; Build:  iscc installer\windlite.iss    (or scripts\build_installer.ps1)
 #define MyAppName "WindLite"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "WindLite"
 #define MyAppExeName "WindLite.exe"
 #define BuildDir "..\dist\WindLite"

@@ -16,12 +16,12 @@ VSVersionInfo(
           '080404b0',
           [StringStruct('CompanyName', 'WindLite'),
            StringStruct('FileDescription', 'WindLite 终端'),
-           StringStruct('FileVersion', '1.0.0.0'),
+           StringStruct('FileVersion', '1.0.1.0'),
            StringStruct('InternalName', 'WindLite'),
            StringStruct('LegalCopyright', 'Open source'),
            StringStruct('OriginalFilename', 'WindLite.exe'),
            StringStruct('ProductName', 'WindLite'),
-           StringStruct('ProductVersion', '1.0.0')])
+           StringStruct('ProductVersion', '1.0.1')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

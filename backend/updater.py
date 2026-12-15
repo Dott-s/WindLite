@@ -5,7 +5,7 @@ import re
 import time
 import urllib.request
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 REPOS = {
     "github": {

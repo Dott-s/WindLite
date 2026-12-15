@@ -50,7 +50,7 @@ WindTerm 主程序并不开源（仓库只有部分组件），本项目是参�
 ## 安装（推荐）
 
 ```powershell
-dist\WindLite-1.0.0-setup.exe     # 双击安装；或 --verysilent 静默安装
+dist\WindLite-1.0.1-setup.exe     # 双击安装；或 --verysilent 静默安装
 ```
 
 - 装到当前用户目录（`%LOCALAPPDATA%\Programs\WindLite`），**不需要管理员权限**，不写系统目录

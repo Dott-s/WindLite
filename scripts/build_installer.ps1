@@ -60,7 +60,7 @@ function Run-Nuitka([string]$outLog, [string]$errLog) {
         "--include-module=backend.quickopen",
         "--output-dir=build\nuitka", "--output-filename=WindLite.exe",
         "--company-name=WindLite", "--product-name=WindLite",
-        "--file-version=1.0.0", "--product-version=1.0.0",
+        "--file-version=1.0.1", "--product-version=1.0.1",
         "--file-description=WindLite", "app.py"
     )
     # Start-Process loses ExitCode when it does the redirection itself (and with

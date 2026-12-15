@@ -1422,10 +1422,23 @@ class TermTab {
       : (this.kind === "local" ? "进程已退出" : "会话已结束"));
     const why = detail ? connErrorText(detail) : "";
     const act = mode === "attach" ? "重新附加" : "重新连接";
+    const banner = "\r\n\x1b[2m── " + label + (why ? "：" + why : "") +
+      " · 按 R " + act + " ──\x1b[0m\r\n";
+    /* a SOL/BIOS/SBMC guest can leave the cursor parked somewhere in the
+       middle or at the top of the screen (absolute cursor addressing, hidden
+       cursor, scroll region).  Wait for queued output to finish, reset the
+       scroll margins, then print the banner right below the last real line
+       instead of wherever the guest left the cursor. */
+    const printBanner = () => {
+      try {
+        this.term.write(this._deadBannerCursorSeq() + banner);
+      } catch (_) { }
+    };
     try {
-      this.term.write("\r\n\x1b[2m── " + label + (why ? "：" + why : "") +
-        " · 按 R " + act + " ──\x1b[0m\r\n");
-    } catch (_) { }
+      this.term.write("\x1b[r", printBanner);
+    } catch (_) {
+      printBanner();
+    }
 
     const bar = el("div", "dead-bar");
     bar.append(el("span", "dead-msg", label + (why ? "：" + why : "")));
@@ -1507,8 +1520,31 @@ class TermTab {
      terminal leaves the shell prompt garbled ("display abnormal"). */
   _restoreTerminalState() {
     try {
-      this.term.write("\x1b[?1049l\x1b[?47l\x1b[?1047l\x1b[?6l\x1b[?7h\x1b[?25h\x1b[4l\x1b[0m\x1b[?1l\x1b>");
+      /* \x1b[r resets DECSTBM scroll margins: without it a guest that set a
+         scroll region leaves the next writes trapped in that region. */
+      this.term.write("\x1b[?1049l\x1b[?47l\x1b[?1047l\x1b[r\x1b[?6l\x1b[?7h\x1b[?25h\x1b[4l\x1b[0m\x1b[?1l\x1b>");
     } catch (_) { }
+  }
+
+  /* move the cursor to the line just below the last non-empty buffer line */
+  _deadBannerCursorSeq() {
+    try {
+      const b = this.term.buffer.active;
+      if (!b) return "";
+      let last = b.length - 1;
+      while (last >= 0) {
+        const ln = b.getLine(last);
+        const t = ln ? ln.translateToString(true) : "";
+        if (t && t.trim()) break;
+        last--;
+      }
+      if (last >= 0 && last >= b.baseY) {
+        const rows = this.term.rows || 24;
+        const row = Math.max(1, Math.min(rows, last - b.baseY + 1));
+        return "\x1b[" + row + ";1H";
+      }
+    } catch (_) { }
+    return "";
   }
 
   resetDisplay() {
@@ -3960,7 +3996,7 @@ function settingsModal() {
 
       <div class="st-sub">关于与更新</div>
       <div class="upd-row">
-        <span class="upd-current">当前版本 v1.0.0</span>
+        <span class="upd-current">当前版本 v1.0.1</span>
         <button type="button" class="btn upd-check">检查更新</button>
         <button type="button" class="btn primary upd-view hidden">查看更新</button>
       </div>
@@ -4261,7 +4297,7 @@ function settingsModal() {
 }
 
 /* ============================ updates ============================ */
-let currentAppVersion = "1.0.0";
+let currentAppVersion = "1.0.1";
 let updateInfo = null;
 
 async function checkForUpdate(opts = {}) {
