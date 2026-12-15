@@ -17,6 +17,21 @@ function utf8ByteLen(s) {
   }
   return n;
 }
+function isAsciiStr(s) { return !/[^\x00-\x7F]/.test(s); }
+function charDisplayWidth(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp === 0 || cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 0;
+  if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+      (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+      (cp >= 0xFE20 && cp <= 0xFE2F)) return 0;
+  if ((cp >= 0x1100 && cp <= 0x115F) || cp === 0x2329 || cp === 0x232A ||
+      (cp >= 0x2E80 && cp <= 0xA4CF && cp !== 0x303F) ||
+      (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+      (cp >= 0xFE10 && cp <= 0xFE19) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+      (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+      (cp >= 0x1F300 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD)) return 2;
+  return 1;
+}
 
 async function api(method, url, body) {
   const opts = { method, headers: {} };
@@ -993,6 +1008,12 @@ class TermTab {
     this._outBusy = false;
     this._bsOldBytes = null;
     this._contRepair = null;
+    this._le = {
+      active: false, synced: true, remoteCur: 0, chars: [], cur: 0,
+      promptCol: 0, historySync: false, restorePending: false, rewrite: null,
+    };
+    this._leOutSeq = 0;
+    this._leIdleTimer = null;
   }
 
   mount() {
@@ -1055,6 +1076,8 @@ class TermTab {
 
     this.term.onData((s) => {
       if (this.zmodemActive || !this._wsOpen()) return;
+      if (this.byteBackspace && !this._altScreen && this._handleByteModeInput(s)) return;
+      if (this.byteBackspace && this._altScreen) this._leReset();
       this.ws.send(enc.encode(s));
     });
     this.term.onResize(({ cols, rows }) => {
@@ -1361,6 +1384,7 @@ class TermTab {
     if (info) {
       if (info.id) this._setId(info.id);
       if (info.byte_backspace !== undefined) this.byteBackspace = !!info.byte_backspace;
+      this._leReset();
       if (info.title) {
         this.title = info.title;
         $(".t-title", this.chip).textContent = info.title;
@@ -1520,8 +1544,355 @@ class TermTab {
      start in the middle of a multibyte character (the common leading bytes
      are assumed to still be on screen).  Convert those runs to real column
      moves and re-attach the dropped leading bytes before xterm sees them. */
+  /* ---- local line-editing shim for byte-mode shells ----
+     readline in a single-byte locale tracks the edit buffer by byte, so a
+     cursor move / delete inside UTF-8 text lands in the middle of a character.
+     Keep the current command line locally for such shells: cursor moves are
+     done on screen, edits are replayed at end-of-line via Ctrl-U/Ctrl-K. */
+  _leReset() {
+    const le = this._le;
+    le.active = false;
+    le.synced = true;
+    le.remoteCur = 0;
+    le.chars = [];
+    le.cur = 0;
+    le.historySync = false;
+    le.restorePending = false;
+    le.rewrite = null;
+    this._leOutSeq++;
+    if (this._leIdleTimer) { clearTimeout(this._leIdleTimer); this._leIdleTimer = null; }
+  }
+
+  _leStart() {
+    const le = this._le;
+    if (le.active) return;
+    let cx = 0;
+    try {
+      const b = this.term.buffer.active;
+      if (b && b.type !== "alternate") cx = b.cursorX;
+    } catch (_) { }
+    le.active = true;
+    le.synced = true;
+    le.remoteCur = 0;
+    le.chars = [];
+    le.cur = 0;
+    le.promptCol = cx;
+    le.historySync = false;
+    le.restorePending = false;
+    le.rewrite = null;
+  }
+
+  _leOutputTick() {
+    this._leOutSeq++;
+    const le = this._le;
+    if (le.active && le.historySync) this._leArmIdle();
+  }
+
+  _leArmIdle() {
+    const seq = this._leOutSeq;
+    if (this._leIdleTimer) clearTimeout(this._leIdleTimer);
+    this._leIdleTimer = setTimeout(() => {
+      this._leIdleTimer = null;
+      if (seq !== this._leOutSeq) return;
+      if (this._outBusy || this._outOps.length) { this._leArmIdle(); return; }
+      this._leRunIdle();
+    }, 60);
+  }
+
+  _leRunIdle() {
+    const le = this._le;
+    if (!le.active) return;
+    if (le.historySync) {
+      le.historySync = false;
+      le.restorePending = false;
+      le.rewrite = null;
+      this._leSyncFromScreen();
+    }
+  }
+
+  _leSyncFromScreen() {
+    const le = this._le;
+    let b;
+    try { b = this.term.buffer.active; } catch (_) { return; }
+    if (!b || b.type === "alternate") return;
+    const line = b.getLine(b.baseY + b.cursorY);
+    if (!line) return;
+    const start = le.promptCol;
+    const end = Math.max(start, b.cursorX);
+    const chars = [];
+    for (let col = start; col < end;) {
+      const cell = line.getCell(col);
+      if (!cell) { col++; continue; }
+      const w = cell.getWidth();
+      if (w === 0) { col++; continue; }
+      let ch = cell.getChars();
+      if (!ch) ch = " ";
+      chars.push(ch);
+      col += w > 0 ? w : 1;
+    }
+    while (chars.length && chars[chars.length - 1] === " ") chars.pop();
+    le.chars = chars;
+    le.cur = chars.length;
+    le.remoteCur = chars.length;
+    le.synced = true;
+    le.restorePending = false;
+    le.rewrite = null;
+  }
+
+  _leRewrite() {
+    const le = this._le;
+    const text = le.chars.join("");
+    le.historySync = false;
+    le.remoteCur = le.chars.length;
+    le.synced = (le.cur === le.chars.length);
+    le.restorePending = (le.cur < le.chars.length);
+    this._leOutSeq++;
+    if (this._leIdleTimer) { clearTimeout(this._leIdleTimer); this._leIdleTimer = null; }
+    if (!this._wsOpen()) return;
+    const raw = enc.encode(text);
+    const out = new Uint8Array(raw.length * 2 + 2);
+    let n = 0;
+    out[n++] = 0x15;
+    out[n++] = 0x0b;
+    /* quote every non-ASCII byte with Ctrl-V: readline in a C locale turns
+       high-bit bytes into meta prefixes when they start a fresh line, while
+       quoted-insert stores the UTF-8 bytes literally */
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] >= 0x80) out[n++] = 0x16;
+      out[n++] = raw[i];
+    }
+    this.ws.send(out.subarray(0, n));
+    /* wait for the full line echo before moving the cursor back to the
+       edit position: Ctrl-U/redraw output can arrive in separate chunks */
+    le.rewrite = text ? { expect: raw, tail: [] } : null;
+  }
+
+  _leQueueDisplay(str) {
+    if (!str) return;
+    this._outOps.push({ type: "raw", bytes: enc.encode(str) });
+    this._pumpOutput();
+  }
+
+  _leMoveDisplayToRemote() {
+    const le = this._le;
+    const pending = !!le.rewrite || le.restorePending;
+    if (!pending) {
+      const a = Math.min(le.cur, le.remoteCur), b = Math.max(le.cur, le.remoteCur);
+      let cols = 0;
+      for (let i = a; i < b; i++) cols += charDisplayWidth(le.chars[i]);
+      if (cols) this._leQueueDisplay(le.remoteCur > le.cur
+        ? (cols === 1 ? "\x1b[C" : "\x1b[" + cols + "C")
+        : "\b".repeat(cols));
+    }
+    return pending;
+  }
+
+  _leMoveTo(cur) {
+    const le = this._le;
+    cur = Math.max(0, Math.min(le.chars.length, cur));
+    if (cur === le.cur) return;
+    const old = le.cur;
+    const a = Math.min(old, cur), b = Math.max(old, cur);
+    let cols = 0;
+    for (let i = a; i < b; i++) cols += charDisplayWidth(le.chars[i]);
+    le.cur = cur;
+    le.synced = (le.remoteCur === le.cur);
+    if (le.rewrite || le.restorePending) {
+      /* a rewritten line is still on its way: apply the final cursor
+         position after its echo arrives */
+      le.restorePending = true;
+      return;
+    }
+    if (!cols) return;
+    if (cur < old) this._leQueueDisplay("\b".repeat(cols));
+    else this._leQueueDisplay(cols === 1 ? "\x1b[C" : "\x1b[" + cols + "C");
+  }
+
+  _leInsertText(text) {
+    const le = this._le;
+    this._leStart();
+    const oldCur = le.cur;
+    const oldLine = le.chars.join("");
+    const ins = Array.from(text);
+    /* non-ASCII input is always replayed as one complete line: readline in a
+       C locale corrupts UTF-8 when its bytes arrive as a separate pty write.
+       Once a line contains non-ASCII text, keep it on the rewrite path too so
+       the remote byte cursor never diverges from what is on screen. */
+    const canPass = le.synced && isAsciiStr(oldLine) && isAsciiStr(text);
+    if (canPass) {
+      le.chars.splice(oldCur, 0, ...ins);
+      le.cur = oldCur + ins.length;
+      le.remoteCur = le.cur;
+      le.synced = true;
+      if (this._wsOpen()) this.ws.send(enc.encode(text));
+      return;
+    }
+    this._leMoveDisplayToRemote();
+    le.chars.splice(oldCur, 0, ...ins);
+    le.cur = oldCur + ins.length;
+    this._leRewrite();
+  }
+
+  _leArrow(dir) {
+    const le = this._le;
+    this._leStart();
+    if (dir < 0) {
+      if (le.cur <= 0) return;
+      const oldLine = le.chars.join("");
+      if (le.synced && isAsciiStr(oldLine)) {
+        le.cur--; le.remoteCur--;
+        if (this._wsOpen()) this.ws.send(enc.encode("\x1b[D"));
+      } else this._leMoveTo(le.cur - 1);
+    } else {
+      if (le.cur >= le.chars.length) return;
+      const oldLine = le.chars.join("");
+      if (le.synced && isAsciiStr(oldLine)) {
+        le.cur++; le.remoteCur = le.cur;
+        if (this._wsOpen()) this.ws.send(enc.encode("\x1b[C"));
+      } else this._leMoveTo(le.cur + 1);
+    }
+  }
+
+  _leBackspace() {
+    const le = this._le;
+    this._leStart();
+    if (le.cur <= 0) return;
+    const oldLine = le.chars.join("");
+    const canPass = le.synced && isAsciiStr(oldLine);
+    if (canPass) {
+      le.chars.splice(le.cur - 1, 1);
+      le.cur--;
+      le.remoteCur = le.cur;
+      if (this._wsOpen()) this.ws.send(enc.encode("\x7f"));
+      return;
+    }
+    this._leMoveDisplayToRemote();
+    le.chars.splice(le.cur - 1, 1);
+    le.cur--;
+    this._leRewrite();
+  }
+
+  _leDelete() {
+    const le = this._le;
+    this._leStart();
+    if (le.cur >= le.chars.length) return;
+    const oldLine = le.chars.join("");
+    const canPass = le.synced && isAsciiStr(oldLine);
+    if (canPass) {
+      le.chars.splice(le.cur, 1);
+      if (this._wsOpen()) this.ws.send(enc.encode("\x1b[3~"));
+      return;
+    }
+    this._leMoveDisplayToRemote();
+    le.chars.splice(le.cur, 1);
+    this._leRewrite();
+  }
+
+  _leKill(kind) {
+    const le = this._le;
+    this._leStart();
+    const oldLine = le.chars.join("");
+    const canPass = le.synced && isAsciiStr(oldLine);
+    if (kind === "u") {
+      if (le.cur <= 0) return;
+      if (!canPass) this._leMoveDisplayToRemote();
+      le.chars.splice(0, le.cur);
+      le.cur = 0;
+      if (canPass) {
+        le.remoteCur = 0;
+        if (this._wsOpen()) this.ws.send(enc.encode("\x15"));
+      } else this._leRewrite();
+    } else if (kind === "k") {
+      if (le.cur >= le.chars.length) return;
+      if (!canPass) this._leMoveDisplayToRemote();
+      le.chars.splice(le.cur);
+      if (canPass) {
+        if (this._wsOpen()) this.ws.send(enc.encode("\x0b"));
+      } else this._leRewrite();
+    } else if (kind === "w") {
+      if (le.cur <= 0) return;
+      let i = le.cur;
+      while (i > 0 && /\s/.test(le.chars[i - 1])) i--;
+      while (i > 0 && !/\s/.test(le.chars[i - 1])) i--;
+      if (i === le.cur) return;
+      if (!canPass) this._leMoveDisplayToRemote();
+      le.chars.splice(i, le.cur - i);
+      le.cur = i;
+      if (canPass) {
+        le.remoteCur = le.cur;
+        if (this._wsOpen()) this.ws.send(enc.encode("\x17"));
+      } else this._leRewrite();
+    }
+  }
+
+  _leMoveEdge(toEnd) {
+    const le = this._le;
+    this._leStart();
+    const target = toEnd ? le.chars.length : 0;
+    if (target === le.cur) return;
+    const oldLine = le.chars.join("");
+    if (le.synced && isAsciiStr(oldLine)) {
+      le.cur = target; le.remoteCur = target;
+      if (this._wsOpen()) this.ws.send(enc.encode(toEnd ? "\x05" : "\x01"));
+    } else this._leMoveTo(target);
+  }
+
+  _lePrepareRemoteOp() {
+    const le = this._le;
+    this._leMoveDisplayToRemote();
+    le.rewrite = null;
+    le.restorePending = false;
+  }
+
+  _leHistoryNav() {
+    const le = this._le;
+    this._leStart();
+    this._lePrepareRemoteOp();
+    le.historySync = true;
+    this._leOutSeq++;
+    this._leArmIdle();
+  }
+
+  _handleByteModeInput(s) {
+    if (!s) return false;
+    const le = this._le;
+    if (s === "\r" || s === "\n") { this._leReset(); return false; }
+    if (s === "\x03") { this._leReset(); return false; }
+    if (s === "\x7f" || s === "\x08") { this._leBackspace(); return true; }
+    if (s === "\x1b[D" || s === "\x1bOD") { this._leArrow(-1); return true; }
+    if (s === "\x1b[C" || s === "\x1bOC") { this._leArrow(1); return true; }
+    if (s === "\x1b[A" || s === "\x1bOA" || s === "\x1b[B" || s === "\x1bOB") {
+      this._leHistoryNav();
+      return false;
+    }
+    if (s === "\x1b[3~") { this._leDelete(); return true; }
+    if (s === "\x1b[H" || s === "\x1bOH" || s === "\x1b[1~") { this._leMoveEdge(false); return true; }
+    if (s === "\x1b[F" || s === "\x1bOF" || s === "\x1b[4~") { this._leMoveEdge(true); return true; }
+    if (s === "\x01") { this._leMoveEdge(false); return true; }
+    if (s === "\x05") { this._leMoveEdge(true); return true; }
+    if (s === "\x15") { this._leKill("u"); return true; }
+    if (s === "\x0b") { this._leKill("k"); return true; }
+    if (s === "\x17") { this._leKill("w"); return true; }
+    if (s === "\t") {
+      if (le.active) {
+        this._lePrepareRemoteOp();
+        le.historySync = true;
+        this._leArmIdle();
+      }
+      return false;
+    }
+    if (!/[\x00-\x1F\x7F]/.test(s)) {
+      this._leInsertText(s);
+      return true;
+    }
+    this._leReset();
+    return false;
+  }
+
   _enqueueOutput(octets) {
     const bytes = octets instanceof Uint8Array ? octets : new Uint8Array(octets);
+    const le = this._le;
+    this._leOutputTick();
     let start = 0;
     for (let i = 0; i < bytes.length; i++) {
       if (bytes[i] !== 8) continue;
@@ -1533,6 +1904,30 @@ class TermTab {
       start = j;
     }
     if (start < bytes.length) this._outOps.push({ type: "text", bytes: bytes.slice(start) });
+    if (le.active && le.rewrite) {
+      const rw = le.rewrite;
+      for (const b of bytes) rw.tail.push(b);
+      const need = rw.expect.length;
+      const cap = need + 64;
+      if (rw.tail.length > cap) rw.tail.splice(0, rw.tail.length - cap);
+      if (need && rw.tail.length >= need) {
+        const off = rw.tail.length - need;
+        let match = true;
+        for (let i = 0; i < need; i++) {
+          if (rw.tail[off + i] !== rw.expect[i]) { match = false; break; }
+        }
+        if (match) {
+          le.rewrite = null;
+          if (le.restorePending) {
+            le.restorePending = false;
+            let cols = 0;
+            for (let i = le.cur; i < le.chars.length; i++) cols += charDisplayWidth(le.chars[i]);
+            le.synced = (le.remoteCur === le.cur);
+            if (cols > 0) this._outOps.push({ type: "raw", bytes: enc.encode("\b".repeat(cols)) });
+          }
+        }
+      }
+    }
     this._pumpOutput();
   }
 
@@ -1551,6 +1946,7 @@ class TermTab {
       }
       let data;
       if (op.type === "bs") data = this._byteBackspaces(op.count);
+      else if (op.type === "raw") data = op.bytes;
       else data = op.raw ? op.bytes : this._repairTextBytes(op.bytes);
       if (!data || !data.length) continue;
       this._outBusy = true;
@@ -1564,6 +1960,7 @@ class TermTab {
       }
       return;
     }
+    if (this.byteBackspace && this._le.active && this._le.historySync) this._leArmIdle();
   }
 
   _byteBackspaces(count) {
