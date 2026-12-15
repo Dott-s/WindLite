@@ -154,3 +154,11 @@ installer/windlite.iss  Inno Setup 安装包脚本
 scripts/build_installer.ps1  一键出免安装目录 + 安装包
 test_e2e.py            冒烟测试
 ```
+
+## 开源许可证
+
+本项目采用 **Apache License 2.0** 开源，详见 [LICENSE](LICENSE)。
+
+Copyright 2026 dengsong (Dott-s)
+
+选择 Apache-2.0 的原因：对个人和商业使用友好，提供明确的专利授权，并与项目使用的 aiohttp、zmodem.js 等依赖许可兼容。第三方依赖仍遵循各自的许可证（见上方技术栈表）。
