@@ -3159,7 +3159,10 @@ const macroPanel = new (class MacroPanel {
     const { backdrop, modal } = openModal(`
       <div class="modal-head"><span>${isNew ? "新建宏命令" : "编辑宏命令"}</span><button class="m-close">×</button></div>
       <div class="modal-body">
-        <div class="form-row"><label>名称</label><input class="mm-name" placeholder="例如：查看磁盘占用" spellcheck="false"></div>
+        <div class="mm-field">
+          <label>名称</label>
+          <input class="mm-name" placeholder="例如：查看磁盘占用" spellcheck="false">
+        </div>
         <div class="mm-field">
           <label>命令（一行一条，执行时逐行发送）</label>
           <textarea class="mm-cmd" rows="5" spellcheck="false" placeholder="df -h"></textarea>
